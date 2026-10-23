@@ -3,6 +3,8 @@ export type VerificationStatus =
   | 'generating_scenarios'
   | 'reviewing_scenarios'
   | 'generating_testcases'
+  | 'validating_testcases'
+  | 'repairing_generated_testcases'
   | 'awaiting_approval'
   | 'uploading_product'
   | 'executing_tests'
@@ -25,6 +27,19 @@ export interface VerificationState {
   max_rounds: number
   repair_count: number
   error?: string
+  error_details?: {
+    code: string
+    message: string
+    retryable: boolean
+    details?: TestcaseValidationIssue[] | Record<string, unknown>
+  }
+}
+
+export interface TestcaseValidationIssue {
+  code: string
+  field: string
+  message: string
+  received?: unknown
 }
 
 export interface ScenarioChange {
@@ -35,8 +50,10 @@ export interface ScenarioChange {
 }
 
 export interface Scenario {
+  scenario_id: string
   summary: string
   viewpoints: string[]
+  viewpoint_ids: string[]
 }
 
 export interface ScenarioProposal {
@@ -58,6 +75,23 @@ export interface ScenarioReview {
 export interface ArtifactBundle {
   testcases: Array<Record<string, unknown>>
   execution_log_paths: string[]
+  testcase_validation_paths: string[]
+  testcase_validations: Array<Record<string, unknown>>
+  testcase_revisions: Array<{
+    revision: number
+    parent_revision?: number
+    sha256: string
+    created_by: string
+    created_at: string
+  }>
+  execution_rounds: Array<{
+    round_number: number
+    testcase_revision: number
+    remote_test_id?: string
+    verdict: 'Pass' | 'Fail'
+    counts: { passed: number; failed: number; unable: number }
+    created_at: string
+  }>
   result_analyses: Array<{
     classification: string
     summary: string

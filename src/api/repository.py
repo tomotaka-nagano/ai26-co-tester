@@ -1,4 +1,5 @@
 import json
+import hashlib
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -47,6 +48,9 @@ class VerificationRepository:
             connection.execute(_CREATE_SCENARIO_MESSAGES)
             connection.execute(_CREATE_SCENARIO_PROPOSALS)
             connection.execute(_CREATE_APPROVAL_EVENTS)
+            connection.execute(_CREATE_TESTCASE_REVISIONS)
+            connection.execute(_CREATE_EXECUTION_ROUNDS)
+            connection.execute(_CREATE_RESULT_ANALYSES)
             columns = {
                 row['name']
                 for row in connection.execute(
@@ -139,6 +143,106 @@ class VerificationRepository:
                 (verification_id,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def create_testcase_revision(
+        self,
+        verification_id: str,
+        path: Path,
+        created_by: str,
+        parent_revision: int | None = None,
+    ) -> dict[str, Any]:
+        sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+        with self._lock, self._connection() as connection:
+            revision = self._next_testcase_revision(connection, verification_id)
+            connection.execute(
+                _INSERT_TESTCASE_REVISION,
+                (
+                    verification_id,
+                    revision,
+                    parent_revision,
+                    str(path),
+                    sha256,
+                    created_by,
+                    datetime.now(UTC).isoformat(),
+                ),
+            )
+        return self.testcase_revisions(verification_id)[-1]
+
+    def testcase_revisions(self, verification_id: str) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                'SELECT revision, parent_revision, path, sha256, created_by, created_at '
+                'FROM testcase_revisions WHERE verification_id = ? ORDER BY revision',
+                (verification_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def create_execution_round(
+        self,
+        verification_id: str,
+        round_number: int,
+        testcase_revision: int,
+        remote_test_id: str | None,
+        verdict: str,
+        counts: dict[str, Any],
+        log_path: Path,
+    ) -> None:
+        with self._lock, self._connection() as connection:
+            connection.execute(
+                _INSERT_EXECUTION_ROUND,
+                (
+                    verification_id,
+                    round_number,
+                    testcase_revision,
+                    remote_test_id,
+                    verdict,
+                    json.dumps(counts, ensure_ascii=False),
+                    str(log_path),
+                    datetime.now(UTC).isoformat(),
+                ),
+            )
+
+    def execution_rounds(self, verification_id: str) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                'SELECT round_number, testcase_revision, remote_test_id, verdict, '
+                'counts_json, log_path, created_at FROM execution_rounds '
+                'WHERE verification_id = ? ORDER BY round_number',
+                (verification_id,),
+            ).fetchall()
+        rounds = [dict(row) for row in rows]
+        for item in rounds:
+            item['counts'] = json.loads(item.pop('counts_json'))
+        return rounds
+
+    def create_result_analysis(
+        self,
+        verification_id: str,
+        round_number: int,
+        analysis: dict[str, Any],
+    ) -> None:
+        with self._lock, self._connection() as connection:
+            connection.execute(
+                _INSERT_RESULT_ANALYSIS,
+                (
+                    verification_id,
+                    round_number,
+                    json.dumps(analysis, ensure_ascii=False),
+                    datetime.now(UTC).isoformat(),
+                ),
+            )
+
+    def result_analyses(self, verification_id: str) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                'SELECT round_number, analysis_json, created_at FROM result_analyses '
+                'WHERE verification_id = ? ORDER BY round_number',
+                (verification_id,),
+            ).fetchall()
+        analyses = [dict(row) for row in rows]
+        for item in analyses:
+            item['analysis'] = json.loads(item.pop('analysis_json'))
+        return analyses
 
     def create_scenario_revision(
         self, verification_id: str, scenarios: list[dict[str, Any]]
@@ -291,6 +395,17 @@ class VerificationRepository:
         return int(row['revision']) + 1
 
     @staticmethod
+    def _next_testcase_revision(
+        connection: sqlite3.Connection, verification_id: str
+    ) -> int:
+        row = connection.execute(
+            'SELECT COALESCE(MAX(revision), 0) AS revision FROM testcase_revisions '
+            'WHERE verification_id = ?',
+            (verification_id,),
+        ).fetchone()
+        return int(row['revision']) + 1
+
+    @staticmethod
     def _scenario_revision(row: sqlite3.Row) -> dict[str, Any]:
         data = dict(row)
         data['scenarios'] = json.loads(data.pop('scenarios_json'))
@@ -384,6 +499,7 @@ _MIGRATION_COLUMNS = {
     'max_rounds': 'INTEGER NOT NULL DEFAULT 1',
     'repair_count': 'INTEGER NOT NULL DEFAULT 0',
     'cycle_number': 'INTEGER NOT NULL DEFAULT 1',
+    'error_details_json': 'TEXT',
 }
 
 
@@ -466,4 +582,69 @@ _INSERT_APPROVAL_EVENT = """
 INSERT INTO approval_events (
     verification_id, action, reason, final_verdict, created_at
 ) VALUES (?, ?, ?, ?, ?)
+"""
+
+
+_CREATE_TESTCASE_REVISIONS = """
+CREATE TABLE IF NOT EXISTS testcase_revisions (
+    verification_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    parent_revision INTEGER,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (verification_id, revision),
+    FOREIGN KEY (verification_id) REFERENCES verifications(id)
+)
+"""
+
+
+_INSERT_TESTCASE_REVISION = """
+INSERT INTO testcase_revisions (
+    verification_id, revision, parent_revision, path, sha256, created_by, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?)
+"""
+
+
+_CREATE_EXECUTION_ROUNDS = """
+CREATE TABLE IF NOT EXISTS execution_rounds (
+    verification_id TEXT NOT NULL,
+    round_number INTEGER NOT NULL,
+    testcase_revision INTEGER NOT NULL,
+    remote_test_id TEXT,
+    verdict TEXT NOT NULL,
+    counts_json TEXT NOT NULL,
+    log_path TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (verification_id, round_number),
+    FOREIGN KEY (verification_id) REFERENCES verifications(id)
+)
+"""
+
+
+_INSERT_EXECUTION_ROUND = """
+INSERT INTO execution_rounds (
+    verification_id, round_number, testcase_revision, remote_test_id,
+    verdict, counts_json, log_path, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+
+_CREATE_RESULT_ANALYSES = """
+CREATE TABLE IF NOT EXISTS result_analyses (
+    verification_id TEXT NOT NULL,
+    round_number INTEGER NOT NULL,
+    analysis_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (verification_id, round_number),
+    FOREIGN KEY (verification_id) REFERENCES verifications(id)
+)
+"""
+
+
+_INSERT_RESULT_ANALYSIS = """
+INSERT INTO result_analyses (
+    verification_id, round_number, analysis_json, created_at
+) VALUES (?, ?, ?, ?)
 """

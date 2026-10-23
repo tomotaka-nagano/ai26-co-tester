@@ -10,7 +10,11 @@ from src.api.execution import (
     EnvironmentRegistry,
     GenerationPipeline,
 )
-from src.api.ai_gen_test import AgenticTestRunner
+from src.api.ai_gen_test import (
+    AgenticTestRunner,
+    read_mcp_resource,
+    validate_mcp_test_case,
+)
 from src.api.models import (
     ArtifactBundle,
     Health,
@@ -48,14 +52,40 @@ def create_service() -> VerificationService:
     repository = VerificationRepository(data_root / 'verifications.db')
     resolver = ArtifactResolver(artifact_root)
     environments = EnvironmentRegistry(environment_path, repository)
+    interface_provider = _interface_provider(environments)
+    validation_provider = _validation_provider(environments)
     return VerificationService(
         repository,
-        GenerationPipeline(resolver),
+        GenerationPipeline(resolver, interface_provider, validation_provider),
         CommandTestRunner(resolver),
         environments,
         data_root / 'verifications',
         AgenticTestRunner(resolver),
     )
+
+
+def _interface_provider(environments: EnvironmentRegistry):
+    def read(environment_id: str) -> tuple[str, str]:
+        config = environments.get(environment_id)
+        url = config.resource_url or config.url
+        if url is None:
+            raise ValueError(f'MCPリソースURLが設定されていません: {environment_id}')
+        uri = config.interface_resource_uri
+        return uri, read_mcp_resource(url, uri, config.timeout_seconds)
+
+    return read
+
+
+def _validation_provider(environments: EnvironmentRegistry):
+    def validate(
+        environment_id: str, test_case: dict
+    ) -> dict | None:
+        config = environments.get(environment_id)
+        if config.backend != 'ai-gen-test' or config.url is None:
+            return None
+        return validate_mcp_test_case(config.url, test_case, config.timeout_seconds)
+
+    return validate
 
 
 def create_app(service: VerificationService | None = None) -> FastAPI:

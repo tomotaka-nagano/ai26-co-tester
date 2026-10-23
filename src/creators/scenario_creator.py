@@ -1,4 +1,5 @@
 import json
+from uuid import uuid4
 from exmgai import Client
 from src.schemas.scenario import ScenarioRefinement, Scenarios
 
@@ -13,6 +14,7 @@ CREATE_PROMPT = """\
 - viewpoints には導出観点のIDではなく、そのシナリオで具体的に何を確認・検証するかを自然言語で記述してください。
 - 要求に関連しない観点は無理に適用しないでください。
 - 重複するシナリオは統合してください。
+- 現在デバッグ用のため、シナリオの生成は最大3件までとしてください。
 
 # 要求リスト
 {requirements}
@@ -33,6 +35,7 @@ REFINE_PROMPT = """\
 - 要求に反する変更は行わず、依頼を反映できない場合は理由を回答してください。
 - replyには依頼への簡潔な回答、reasonには変更点と根拠を記述してください。
 - scenariosには変更後の完全なシナリオ一覧を返してください。
+- 現在デバッグ用のため、シナリオの生成は最大3件までとしてください。
 
 # 要求
 {requirements}
@@ -59,7 +62,7 @@ class ScenarioCreator:
             table_body=self._create_viewpoints_table()
         )
 
-        client = Client('gpt-5.4')
+        client = Client('gpt-6-luna')
         response = client.chat.create(
             prompt,
             response_format=Scenarios,
@@ -78,11 +81,33 @@ class ScenarioCreator:
             history=json.dumps(history, ensure_ascii=False, indent=2),
             message=message,
         )
-        response = Client('gpt-5.4').chat.create(
+        response = Client('gpt-6-luna').chat.create(
             prompt,
             response_format=ScenarioRefinement,
         )
-        return ScenarioRefinement.model_validate(response.content)
+        refinement = ScenarioRefinement.model_validate(response.content)
+        self._preserve_traceability(scenarios, refinement)
+        return refinement
+
+    @staticmethod
+    def _preserve_traceability(
+        current: list[dict], refinement: ScenarioRefinement
+    ) -> None:
+        by_summary = {item['summary']: item for item in current}
+        for index, scenario in enumerate(refinement.scenarios):
+            previous = by_summary.get(scenario.summary)
+            if previous is None and index < len(current):
+                previous = current[index]
+            if previous is None:
+                continue
+            scenario.scenario_id = previous.get('scenario_id', scenario.scenario_id)
+            previous_viewpoints = dict(zip(
+                previous.get('viewpoints', []), previous.get('viewpoint_ids', [])
+            ))
+            scenario.viewpoint_ids = [
+                previous_viewpoints.get(viewpoint, str(uuid4()))
+                for viewpoint in scenario.viewpoints
+            ]
 
     def _create_viewpoints_table(self) -> str:
         table_body = ""

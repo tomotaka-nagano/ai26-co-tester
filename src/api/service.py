@@ -12,6 +12,7 @@ from src.api.execution import (
     EnvironmentRegistry,
     ExecutionCanceled,
     GenerationPipeline,
+    TestcaseValidationError,
 )
 from src.api.ai_gen_test import AgenticTestRunner, RemoteTestCanceled
 from src.api.models import (
@@ -30,6 +31,7 @@ from src.api.models import (
     VerificationRerun,
     VerificationState,
     VerificationStatus,
+    VerificationErrorDetail,
 )
 from src.api.repository import TERMINAL_STATUSES, VerificationRepository
 
@@ -51,6 +53,8 @@ class InvalidRequestError(ServiceError):
 
 
 class VerificationService:
+    SCHEMA_REPAIR_LIMIT = 2
+
     def __init__(
         self,
         repository: VerificationRepository,
@@ -99,6 +103,7 @@ class VerificationService:
             max_rounds=row['max_rounds'],
             repair_count=row['repair_count'],
             error=row['error'],
+            error_details=self._error_details(row.get('error_details_json')),
             created_at=row['created_at'],
             updated_at=row['updated_at'],
         )
@@ -135,12 +140,26 @@ class VerificationService:
             if paths.get('result_analysis_log_path')
             else None
         )
+        manifest_path = (
+            Path(paths['source_manifest_path'])
+            if paths.get('source_manifest_path')
+            else None
+        )
         return ArtifactBundle(
             verification_id=verification_id,
+            source_manifest_path=str(manifest_path) if manifest_path else None,
+            source_manifest=self._read_optional_json(
+                str(manifest_path) if manifest_path else None
+            ),
             scenarios_path=str(scenario_path) if scenario_path else None,
             scenarios=self._read_scenarios(scenario_path),
             testcases_path=str(testcase_path),
             testcases=json.loads(testcase_path.read_text(encoding='utf-8')),
+            testcase_validation_paths=paths.get('testcase_validation_paths', []),
+            testcase_validations=[
+                self._read_optional_json(path)
+                for path in paths.get('testcase_validation_paths', [])
+            ],
             execution_log_path=str(execution_path) if execution_path else None,
             execution_log=execution_path.read_text(encoding='utf-8')
             if execution_path
@@ -150,6 +169,9 @@ class VerificationService:
             result_analyses=self._read_optional_json(
                 str(analysis_path) if analysis_path else None
             ),
+            testcase_revisions=self.repository.testcase_revisions(verification_id),
+            execution_rounds=self.repository.execution_rounds(verification_id),
+            result_analysis_records=self.repository.result_analyses(verification_id),
             llm_judgment_log_path=str(judgment_path),
             llm_judgments=json.loads(judgment_path.read_text(encoding='utf-8')),
             agent_decision_log_path=paths.get('agent_decision_log_path'),
@@ -392,6 +414,8 @@ class VerificationService:
             progress_completed=0,
             repair_count=0,
             cycle_number=row['cycle_number'] + 1,
+            error=None,
+            error_details_json=None,
         )
         self.executor.submit(self._regenerate_scenarios, verification_id)
         return self._accepted(self._get_row(verification_id))
@@ -473,13 +497,19 @@ class VerificationService:
                 verification_id, status=VerificationStatus.GENERATING_TESTCASES
             )
             artifacts = self.pipeline.generate(
-                request, self.work_root / verification_id
+                request,
+                self.work_root / verification_id,
+                lambda completed, total: self._progress(
+                    verification_id, completed, total
+                ),
+                lambda: self._check_canceled(verification_id),
             )
             if artifacts.get('scenarios_path'):
                 scenarios = self._read_scenarios(Path(artifacts['scenarios_path']))
                 self.repository.create_scenario_revision(
                     verification_id, scenarios
                 )
+            self._validate_generated_testcases(verification_id, request, artifacts)
             self._store_testcases_and_continue(verification_id, request, artifacts)
         except ExecutionCanceled:
             self.repository.update(verification_id, status=VerificationStatus.CANCELED)
@@ -492,17 +522,71 @@ class VerificationService:
             row = self._get_row(verification_id)
             request = VerificationCreate.model_validate_json(row['request_json'])
             artifacts = json.loads(row['artifacts_json'])
+            work_dir = self.work_root / verification_id
+            checkpoint = work_dir / 'testcases-generation-progress.json'
+            artifacts['testcase_generation_checkpoint_path'] = str(checkpoint)
+            self.repository.update(verification_id, artifacts_json=artifacts)
             generated = self.pipeline.generate_testcases(
                 request,
-                self.work_root / verification_id,
+                work_dir,
                 Path(artifacts['scenarios_path']),
+                lambda completed, total: self._progress(
+                    verification_id, completed, total
+                ),
+                lambda: self._check_canceled(verification_id),
             )
             artifacts.update(generated)
+            self._validate_generated_testcases(verification_id, request, artifacts)
             self._store_testcases_and_continue(verification_id, request, artifacts)
         except ExecutionCanceled:
             self.repository.update(verification_id, status=VerificationStatus.CANCELED)
         except Exception as error:
             self._fail(verification_id, error)
+
+    def _validate_generated_testcases(
+        self,
+        verification_id: str,
+        request: VerificationCreate,
+        artifacts: dict[str, Any],
+    ) -> None:
+        testcase_path = Path(artifacts['testcases_path'])
+        validation_paths = artifacts.setdefault('testcase_validation_paths', [])
+        for attempt in range(1, self.SCHEMA_REPAIR_LIMIT + 2):
+            self._check_canceled(verification_id)
+            testcases = json.loads(testcase_path.read_text(encoding='utf-8'))
+            self.repository.update(
+                verification_id,
+                status=VerificationStatus.VALIDATING_TESTCASES,
+                artifacts_json=artifacts,
+            )
+            result = self.pipeline.validate_testcases(request, testcases)
+            validation_path = testcase_path.parent / f'testcase-validation-attempt-{attempt}.json'
+            validation_path.write_text(
+                json.dumps(
+                    {'attempt': attempt, 'testcases': testcases, **result},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding='utf-8',
+            )
+            validation_paths.append(str(validation_path))
+            self.repository.update(verification_id, artifacts_json=artifacts)
+            if result.get('valid') is True:
+                return
+            errors = result.get('errors') or []
+            if attempt > self.SCHEMA_REPAIR_LIMIT:
+                raise TestcaseValidationError(errors)
+            self.repository.update(
+                verification_id,
+                status=VerificationStatus.REPAIRING_GENERATED_TESTCASES,
+            )
+            repaired = self.pipeline.repair_testcase_schema(
+                request, testcases, errors, testcase_path.parent
+            )
+            testcase_path.write_text(
+                json.dumps(repaired, ensure_ascii=False, indent=2),
+                encoding='utf-8',
+            )
 
     def _regenerate_scenarios(self, verification_id: str) -> None:
         try:
@@ -528,6 +612,11 @@ class VerificationService:
     ) -> None:
         testcases = json.loads(
             Path(artifacts['testcases_path']).read_text(encoding='utf-8')
+        )
+        self.repository.create_testcase_revision(
+            verification_id,
+            Path(artifacts['testcases_path']),
+            'ai_generation',
         )
         self.repository.update(
             verification_id, artifacts_json=artifacts, progress_total=len(testcases)
@@ -641,11 +730,27 @@ class VerificationService:
         artifacts = json.loads(row['artifacts_json'])
         archived_log = self._archive_execution_log(row, log_path, artifacts)
         artifacts['execution_log_path'] = str(archived_log)
+        round_number = row['repair_count'] + 1
+        revision = self._current_testcase_revision(
+            verification_id, Path(artifacts['testcases_path'])
+        )
+        self.repository.create_execution_round(
+            verification_id,
+            round_number,
+            revision,
+            row['remote_test_id'],
+            str(result['verdict']),
+            result['counts'],
+            archived_log,
+        )
         if decision_path:
             artifacts['agent_decision_log_path'] = str(decision_path)
         analysis = self._analyze_failure(row, artifacts, archived_log, result)
         if analysis:
             self._record_analysis(artifacts, analysis)
+            self.repository.create_result_analysis(
+                verification_id, round_number, analysis.model_dump(mode='json')
+            )
             if self._repair_and_rerun(verification_id, row, artifacts, analysis):
                 return
         report_path = Path(artifacts['testcases_path']).parent / 'report.json'
@@ -734,13 +839,23 @@ class VerificationService:
             return False
         path = Path(artifacts['testcases_path'])
         current = json.loads(path.read_text(encoding='utf-8'))
-        repaired = self.pipeline.repair_testcases(request, current, analysis)
+        repaired = self.pipeline.repair_testcases(
+            request, current, analysis, path.parent
+        )
         if self._canonical_json(current) == self._canonical_json(repaired):
             return False
         repair_count = row['repair_count'] + 1
         repaired_path = path.parent / f'testcases-revision-{repair_count + 1}.json'
         repaired_path.write_text(
             json.dumps(repaired, ensure_ascii=False, indent=2), encoding='utf-8'
+        )
+        revisions = self.repository.testcase_revisions(verification_id)
+        parent_revision = revisions[-1]['revision'] if revisions else None
+        self.repository.create_testcase_revision(
+            verification_id,
+            repaired_path,
+            'ai_repair',
+            parent_revision,
         )
         artifacts['testcases_path'] = str(repaired_path)
         self.repository.update(
@@ -758,6 +873,17 @@ class VerificationService:
     def _canonical_json(value: Any) -> str:
         return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
+    def _current_testcase_revision(
+        self, verification_id: str, testcase_path: Path
+    ) -> int:
+        revisions = self.repository.testcase_revisions(verification_id)
+        if not revisions:
+            revision = self.repository.create_testcase_revision(
+                verification_id, testcase_path, 'legacy_execution'
+            )
+            return revision['revision']
+        return revisions[-1]['revision']
+
     @staticmethod
     def _requires_result_approval(row: dict[str, Any]) -> bool:
         request = VerificationCreate.model_validate_json(row['request_json'])
@@ -769,10 +895,28 @@ class VerificationService:
         return VerificationStatus.COMPLETED
 
     def _fail(self, verification_id: str, error: Exception) -> None:
+        detail = {
+            'code': getattr(error, 'code', None) or 'INTERNAL_ERROR',
+            'message': getattr(error, 'message', None) or str(error),
+            'retryable': bool(getattr(error, 'retryable', False)),
+            'details': getattr(error, 'details', None),
+        }
         self.repository.update(
-            verification_id, status=VerificationStatus.ERROR, error=str(error)
+            verification_id,
+            status=VerificationStatus.ERROR,
+            error=str(error),
+            error_details_json=detail,
         )
         self._send_webhook(verification_id)
+
+    @staticmethod
+    def _error_details(value: str | None) -> VerificationErrorDetail | None:
+        if not value:
+            return None
+        detail = json.loads(value)
+        detail['code'] = detail.get('code') or 'INTERNAL_ERROR'
+        detail['message'] = detail.get('message') or '詳細不明のエラーです'
+        return VerificationErrorDetail.model_validate(detail)
 
     def _send_webhook(self, verification_id: str) -> None:
         row = self._get_row(verification_id)
@@ -784,6 +928,8 @@ class VerificationService:
             'status': row['status'],
             'error': row['error'],
         }
+        if row.get('error_details_json'):
+            payload['error_details'] = json.loads(row['error_details_json'])
         if row['result_json']:
             payload['result'] = json.loads(row['result_json'])
         for _ in range(3):

@@ -45,13 +45,13 @@ def parse_pdf(uploads: list[UploadFile]) -> Requirements:
         filename = upload.filename or f"upload_{index}.pdf"
         if Path(filename).suffix.lower() != ".pdf":
             raise ValueError(f"Unsupported file extension: {filename}")
-        files.append(_UploadFileAdapter(upload=upload, fallback_filename=filename))
+        files.append(_UploadFileAdapter(
+            upload=upload, fallback_filename=filename))
 
-    client = Client("gpt-5.4")
+    client = Client('gpt-6-luna')
     response = client.chat.create(
         PROMPT,
         response_format=Requirements,
         files=files,
     )
     return Requirements.model_validate(response.content)
-

@@ -1,17 +1,20 @@
 import hashlib
 import json
+import shutil
 import subprocess
 import tomllib
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
+from uuid import uuid4
 
 from fastapi import UploadFile
 from exmgai import Client
 
 from src.api.models import (
     AgentDecision,
+    AgentDecisionResponse,
     ArtifactReference,
     ResultAnalysis,
     TestCounts,
@@ -24,6 +27,7 @@ from src.creators.scenario_creator import ScenarioCreator
 from src.creators.testcase_creator import TestcaseCreator
 from src.parsers.requirement_parser import parse_pdf
 from src.schemas.inputs import Requirement
+from src.schemas.testcase import executable_testcase
 
 
 FAILURE_PROMPT = """\
@@ -52,6 +56,16 @@ FAILURE_PROMPT = """\
 """
 
 
+class TestcaseValidationError(Exception):
+    def __init__(self, details: list[dict[str, Any]]):
+        message = 'MCPスキーマ検証に合格するテストケースを生成できませんでした'
+        super().__init__(f'INVALID_SCHEMA: {message}')
+        self.code = 'INVALID_SCHEMA'
+        self.message = message
+        self.retryable = False
+        self.details = details
+
+
 AGENT_PROMPT = """\
 あなたは組込み製品の検証を自律的に進めるテストエージェントです。
 要求に対する未検証観点と直前までの実行結果を分析し、追加テストが必要か判断してください。
@@ -60,6 +74,8 @@ AGENT_PROMPT = """\
 - 成功したという理由だけで終了せず、要求上の未検証観点を確認してください。
 - 既存テストと重複するテストは生成しないでください。
 - 追加テストはテスト環境ルールに厳密に準拠した JSON オブジェクトとして返してください。
+- assertionsのexpectedには具体的な値を指定し、他フィールド名や式を指定しないでください。
+- 数値比較演算子には数値のexpectedを指定してください。
 - 追加すべき観点がなければ continue_verification=false、testcases=[] としてください。
 
 # 要求
@@ -108,40 +124,89 @@ class ArtifactResolver:
 
 
 class GenerationPipeline:
-    def __init__(self, resolver: ArtifactResolver):
+    def __init__(
+        self,
+        resolver: ArtifactResolver,
+        interface_provider: Callable[[str], tuple[str, str]],
+        validation_provider: Callable[[str, dict[str, Any]], dict[str, Any] | None] | None = None,
+    ):
         self.resolver = resolver
+        self.interface_provider = interface_provider
+        self.validation_provider = validation_provider
 
-    def generate(self, request: Any, work_dir: Path) -> dict[str, str]:
+    def generate(
+        self,
+        request: Any,
+        work_dir: Path,
+        progress: Callable[[int, int], None] | None = None,
+        canceled: Callable[[], bool] | None = None,
+    ) -> dict[str, str]:
         artifacts = self.generate_scenarios(request, work_dir)
         artifacts.update(
-            self.generate_testcases(request, work_dir, Path(artifacts['scenarios_path']))
+            self.generate_testcases(
+                request,
+                work_dir,
+                Path(artifacts['scenarios_path']),
+                progress,
+                canceled,
+            )
         )
         return artifacts
 
     def generate_scenarios(self, request: Any, work_dir: Path) -> dict[str, str]:
         work_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path = self._snapshot_inputs(request, work_dir)
         requirements = self._load_source_documents(request)
         scenarios = ScenarioCreator(requirements).create()
         scenario_path = work_dir / 'scenarios.json'
         scenario_path.write_text(scenarios.model_dump_json(indent=2), encoding='utf-8')
         judgment_path = self._write_judgments(work_dir, scenarios.model_dump()['items'])
         return {
+            'source_manifest_path': str(manifest_path),
             'scenarios_path': str(scenario_path),
             'llm_judgment_log_path': str(judgment_path),
         }
 
     def generate_testcases(
-        self, request: Any, work_dir: Path, scenario_path: Path
+        self,
+        request: Any,
+        work_dir: Path,
+        scenario_path: Path,
+        progress: Callable[[int, int], None] | None = None,
+        canceled: Callable[[], bool] | None = None,
     ) -> dict[str, str]:
-        groups = TestcaseCreator(self._resolve_interface_spec(request)).generate(
-            scenario_path
+        checkpoint_path = work_dir / 'testcases-generation-progress.json'
+        groups = TestcaseCreator(self._interface_document(request, work_dir)).generate(
+            scenario_path, progress, canceled, checkpoint_path
         )
         testcases = [testcase for group in groups for testcase in group]
         testcase_path = work_dir / 'testcases.json'
         testcase_path.write_text(
             json.dumps(testcases, ensure_ascii=False, indent=2), encoding='utf-8'
         )
-        return {'testcases_path': str(testcase_path)}
+        return {
+            'testcases_path': str(testcase_path),
+            'testcase_generation_checkpoint_path': str(checkpoint_path),
+        }
+
+    def validate_testcases(
+        self, request: Any, testcases: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        if self.validation_provider is None:
+            return {'valid': True, 'errors': []}
+        payload = {'scenarios': [executable_testcase(item) for item in testcases]}
+        response = self.validation_provider(request.test_environment_id, payload)
+        return response or {'valid': True, 'errors': []}
+
+    def repair_testcase_schema(
+        self,
+        request: Any,
+        testcases: list[dict[str, Any]],
+        errors: list[dict[str, Any]],
+        work_dir: Path,
+    ) -> list[dict[str, Any]]:
+        creator = TestcaseCreator(self._interface_document(request, work_dir))
+        return creator.repair_validation_errors(testcases, errors)
 
     def refine_scenarios(
         self,
@@ -170,12 +235,29 @@ class GenerationPipeline:
             testcases=json.dumps(testcases, ensure_ascii=False, indent=2),
             results=json.dumps(results, ensure_ascii=False, indent=2),
         )
-        response = Client('gpt-5.4').chat.create(prompt, response_format=AgentDecision)
-        decision = AgentDecision.model_validate(response.content)
+        response = Client('gpt-6-luna').chat.create(prompt, response_format=AgentDecisionResponse)
+        parsed = AgentDecisionResponse.model_validate(response.content)
+        decision = AgentDecision.model_validate(parsed.model_dump(mode='json', exclude_none=True))
         decision.testcases = self._remove_duplicates(testcases, decision.testcases)
+        for testcase in decision.testcases:
+            testcase.setdefault('testcase_id', str(uuid4()))
+            testcase.setdefault('scenario_id', None)
+            testcase.setdefault('viewpoint_ids', [])
         if not decision.testcases:
             decision.continue_verification = False
+        if decision.continue_verification:
+            decision.testcases = self._validate_additional_tests(request, rules, decision.testcases)
         return decision
+
+    def _validate_additional_tests(self, request, rules, testcases):
+        for attempt in range(3):
+            result = self.validate_testcases(request, testcases)
+            if result.get('valid') is True:
+                return testcases
+            errors = result.get('errors') or []
+            if attempt == 2:
+                raise TestcaseValidationError(errors)
+            testcases = TestcaseCreator(rules).repair_validation_errors(testcases, errors)
 
     def analyze_failure(
         self,
@@ -189,7 +271,7 @@ class GenerationPipeline:
             testcases=json.dumps(testcases, ensure_ascii=False, indent=2),
             results=json.dumps(results, ensure_ascii=False, indent=2),
         )
-        response = Client('gpt-5.4').chat.create(
+        response = Client('gpt-6-luna').chat.create(
             prompt, response_format=ResultAnalysis
         )
         return ResultAnalysis.model_validate(response.content)
@@ -199,8 +281,9 @@ class GenerationPipeline:
         request: Any,
         testcases: list[dict[str, Any]],
         analysis: ResultAnalysis,
+        work_dir: Path,
     ) -> list[dict[str, Any]]:
-        creator = TestcaseCreator(self._resolve_interface_spec(request))
+        creator = TestcaseCreator(self._interface_document(request, work_dir))
         return creator.repair(testcases, analysis.model_dump(mode='json'))
 
     def _load_source_documents(self, request: Any) -> str:
@@ -217,9 +300,73 @@ class GenerationPipeline:
         content = self._load_requirements(path)
         return f'## {document.type.value}: {title}\n出典: {path}\n\n{content}'
 
-    def _resolve_interface_spec(self, request: Any) -> Path:
-        reference = request.interface_spec or request.design
-        return self.resolver.resolve(reference)
+    def _interface_document(self, request: Any, work_dir: Path) -> str:
+        path = work_dir / 'inputs' / 'mcp-interface.md'
+        if path.exists():
+            return path.read_text(encoding='utf-8')
+        uri, content = self.interface_provider(request.test_environment_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding='utf-8')
+        self._append_resource_manifest(work_dir, uri, path)
+        return content
+
+    @staticmethod
+    def _append_resource_manifest(work_dir: Path, uri: str, path: Path) -> None:
+        manifest_path = work_dir / 'source-manifest.json'
+        entries = json.loads(manifest_path.read_text(encoding='utf-8'))
+        entries.append({
+            'role': 'test_case_rules',
+            'source_uri': uri,
+            'snapshot_path': str(path),
+            'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+        })
+        manifest_path.write_text(
+            json.dumps(entries, ensure_ascii=False, indent=2), encoding='utf-8'
+        )
+
+    def _snapshot_inputs(self, request: Any, work_dir: Path) -> Path:
+        snapshot_root = work_dir / 'inputs'
+        snapshot_root.mkdir(parents=True, exist_ok=True)
+        references = self._input_references(request)
+        entries = [
+            entry
+            for index, (role, reference) in enumerate(references, start=1)
+            for entry in self._snapshot_reference(
+                role, self.resolver.resolve(reference), snapshot_root / str(index)
+            )
+        ]
+        path = work_dir / 'source-manifest.json'
+        path.write_text(json.dumps(entries, ensure_ascii=False, indent=2), encoding='utf-8')
+        return path
+
+    @staticmethod
+    def _input_references(request: Any) -> list[tuple[str, Any]]:
+        documents = [
+            (document.type.value, document.artifact)
+            for document in request.source_documents
+        ]
+        if not documents:
+            documents.append(('requirements', request.requirements))
+        return documents
+
+    @staticmethod
+    def _snapshot_reference(role: str, source: Path, target: Path) -> list[dict]:
+        paths = [source] if source.is_file() else [
+            path for path in sorted(source.rglob('*')) if path.is_file()
+        ]
+        entries = []
+        for path in paths:
+            relative = Path(path.name) if source.is_file() else path.relative_to(source)
+            destination = target / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, destination)
+            entries.append({
+                'role': role,
+                'source_path': str(path),
+                'snapshot_path': str(destination),
+                'sha256': hashlib.sha256(destination.read_bytes()).hexdigest(),
+            })
+        return entries
 
     @staticmethod
     def _remove_duplicates(
@@ -242,7 +389,7 @@ class GenerationPipeline:
         prompt = FAILURE_PROMPT.format(
             results=json.dumps(failures, ensure_ascii=False, indent=2)
         )
-        response = Client('gpt-5.4').chat.create(prompt)
+        response = Client('gpt-6-luna').chat.create(prompt)
         judgments = json.loads(judgment_path.read_text(encoding='utf-8'))
         judgments.append({'failure_interpretation': response.content})
         judgment_path.write_text(
@@ -303,6 +450,8 @@ class EnvironmentConfig:
     backend: str = 'command'
     command: list[str] | None = None
     url: str | None = None
+    resource_url: str | None = None
+    interface_resource_uri: str = 'pot-sim://docs/test-case-rules'
     base_revision: str = 'baseline'
     max_rounds: int = 3
     poll_interval_seconds: float = 0.5
@@ -314,6 +463,8 @@ class EnvironmentConfig:
             raise ValueError(f'command 環境には command が必要です: {self.id}')
         if self.backend == 'ai-gen-test' and not self.url:
             raise ValueError(f'ai-gen-test 環境には url が必要です: {self.id}')
+        if not self.resource_url and not self.url:
+            raise ValueError(f'テスト環境には resource_url または url が必要です: {self.id}')
         if self.backend not in {'command', 'ai-gen-test'}:
             raise ValueError(f'未対応の環境 backend です: {self.backend}')
         if self.max_rounds < 1:
@@ -396,7 +547,8 @@ class CommandTestRunner:
         testcase_path = work_dir / f'testcase-{index}.json'
         result_path = work_dir / f'result-{index}.json'
         testcase_path.write_text(
-            json.dumps(testcase, ensure_ascii=False, indent=2), encoding='utf-8'
+            json.dumps(executable_testcase(testcase), ensure_ascii=False, indent=2),
+            encoding='utf-8',
         )
         values = {
             'product_path': product,

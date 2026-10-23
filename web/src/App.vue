@@ -13,7 +13,7 @@ import {
   Send,
   X,
 } from '@lucide/vue'
-import { api, type ArtifactBundle, type ScenarioProposal, type ScenarioReview, type VerificationState } from './api'
+import { api, type ArtifactBundle, type ScenarioProposal, type ScenarioReview, type TestcaseValidationIssue, type VerificationState } from './api'
 
 const verificationId = ref('')
 const state = ref<VerificationState>()
@@ -28,7 +28,6 @@ let pollTimer: number | undefined
 const form = ref({
   workflowStepId: 'integration-test-01',
   requirementPath: 'C:/dev/ai26/resource/input/pot-spec-v6.pdf',
-  interfacePath: 'C:/dev/ai26/ai26-pot-test-env/doc/api',
   productPath: 'C:/dev/ai26/ai26-pot-application',
   environmentId: 'ai-gen-test',
   maxRepairRounds: 2,
@@ -44,14 +43,61 @@ const steps = [
 const currentStep = computed(() => {
   const status = state.value?.status
   if (!status || ['accepted', 'generating_scenarios', 'reviewing_scenarios'].includes(status)) return 1
-  if (['generating_testcases', 'awaiting_approval'].includes(status)) return 2
+  if (['generating_testcases', 'validating_testcases', 'repairing_generated_testcases', 'awaiting_approval'].includes(status)) return 2
   if (['uploading_product', 'executing_tests', 'analyzing_results', 'repairing_testcases'].includes(status)) return 3
   return 4
 })
 
+const phaseCopy: Record<VerificationState['status'], { title: string; detail: string; progress: number }> = {
+  accepted: { title: '検証を受け付けました', detail: '検証処理の開始を待っています。', progress: 3 },
+  generating_scenarios: { title: 'テストシナリオを作成しています', detail: '要求仕様から検証観点を抽出しています。', progress: 12 },
+  reviewing_scenarios: { title: 'テストシナリオを確認してください', detail: 'シナリオの修正と確定を待っています。', progress: 25 },
+  generating_testcases: { title: 'テストケースを作成しています', detail: '確定したシナリオを実行可能な手順へ変換しています。', progress: 38 },
+  validating_testcases: { title: 'テストケースを検証しています', detail: 'MCPのスキーマに適合しているか確認しています。', progress: 42 },
+  repairing_generated_testcases: { title: 'テストケースを修正しています', detail: 'スキーマ検証結果に基づいて不正な項目を修正しています。', progress: 44 },
+  awaiting_approval: { title: 'テストケースの承認を待っています', detail: '生成したテストケースを確認してください。', progress: 45 },
+  uploading_product: { title: 'テスト対象を準備しています', detail: 'テスト対象をシミュレーション環境へ送信しています。', progress: 52 },
+  executing_tests: { title: 'テストを実行しています', detail: 'シミュレーション環境でテストケースを実行しています。', progress: 58 },
+  analyzing_results: { title: 'テスト結果を分析しています', detail: '実行結果とログから判定理由を整理しています。', progress: 82 },
+  repairing_testcases: { title: 'テストケースを修復しています', detail: '分析結果に基づいてテスト手順を修正しています。', progress: 86 },
+  awaiting_result_approval: { title: 'テスト結果を確認してください', detail: '最終判定を待っています。', progress: 95 },
+  completed: { title: '検証が完了しました', detail: 'すべての検証処理が完了しました。', progress: 100 },
+  completed_ok: { title: '検証がOKで完了しました', detail: '検証結果はOKとして確定されました。', progress: 100 },
+  completed_ng: { title: '検証がNGで完了しました', detail: '検証結果はNGとして確定されました。', progress: 100 },
+  error: { title: '検証中にエラーが発生しました', detail: 'エラー内容を確認してください。', progress: 100 },
+  canceled: { title: '検証を中止しました', detail: '検証処理はキャンセルされました。', progress: 100 },
+}
+
+const phase = computed(() => state.value ? phaseCopy[state.value.status] : phaseCopy.accepted)
 const progress = computed(() => {
+  const current = state.value
+  if (!current) return phase.value.progress
+  if (current.status === 'generating_testcases' && current.progress.total) {
+    const ratio = Math.min(current.progress.completed / current.progress.total, 1)
+    return Math.round(25 + ratio * 13)
+  }
+  if (current.status === 'analyzing_results') return Math.min(80 + current.repair_count * 11, 95)
+  if (current.status === 'repairing_testcases') return Math.min(78 + current.repair_count * 6, 94)
+  if (current.status !== 'executing_tests' || !current.progress.total) return phase.value.progress
+  const ratio = Math.min(current.progress.completed / current.progress.total, 1)
+  const start = current.repair_count ? Math.min(78 + current.repair_count * 6, 93) : phase.value.progress
+  const range = current.repair_count ? Math.min(6, 95 - start) : 20
+  return Math.round(start + ratio * range)
+})
+const progressLabel = computed(() => {
   const value = state.value?.progress
-  return value?.total ? Math.round((value.completed / value.total) * 100) : 0
+  if (['generating_testcases', 'executing_tests'].includes(state.value?.status ?? '') && value?.total) return `${value.completed} / ${value.total} 件`
+  return `${progress.value}%`
+})
+const progressActive = computed(() => !terminal.value && !['reviewing_scenarios', 'awaiting_approval', 'awaiting_result_approval', 'error', 'canceled'].includes(state.value?.status ?? ''))
+const validationIssues = computed<TestcaseValidationIssue[]>(() => {
+  const details = state.value?.error_details?.details
+  return Array.isArray(details) ? details : []
+})
+const errorReason = computed(() => {
+  const details = state.value?.error_details?.details
+  if (!details || Array.isArray(details) || typeof details !== 'object') return ''
+  return typeof details.reason === 'string' ? details.reason : JSON.stringify(details)
 })
 
 const pendingProposals = computed(() => review.value?.proposals.filter((item) => item.status === 'pending') ?? [])
@@ -78,7 +124,6 @@ async function createVerification() {
         title: '要求仕様書',
         artifact: { path: form.value.requirementPath },
       }],
-      interface_spec: { path: form.value.interfacePath },
       product: { path: form.value.productPath },
       test_environment_id: form.value.environmentId,
       idempotency_key: `${form.value.workflowStepId}-${Date.now()}`,
@@ -190,7 +235,6 @@ onUnmounted(stopPolling)
         <form class="setup-form" @submit.prevent="createVerification">
           <label>工程ID<input v-model="form.workflowStepId" required /></label>
           <label class="wide">要求仕様書<input v-model="form.requirementPath" required /></label>
-          <label class="wide">シミュレーションI/F<input v-model="form.interfacePath" required /></label>
           <label class="wide">テスト対象ソフトウェア<input v-model="form.productPath" required /></label>
           <label>テスト環境<select v-model="form.environmentId"><option value="ai-gen-test">AI Gen Test MCP</option><option value="local">Local command runner</option></select></label>
           <label>自動修復上限<input v-model.number="form.maxRepairRounds" type="number" min="0" max="10" /></label>
@@ -201,10 +245,10 @@ onUnmounted(stopPolling)
       <template v-else>
         <section class="status-strip">
           <div><span>現在の工程</span><strong>{{ steps[currentStep - 1]?.label }}</strong></div>
-          <div><span>進捗</span><strong>{{ state.progress.completed }} / {{ state.progress.total }}</strong></div>
+          <div><span>進捗</span><strong>{{ progressLabel }}</strong></div>
           <div><span>Agent round</span><strong>{{ state.agent_round }} / {{ state.max_rounds }}</strong></div>
           <div><span>Repair</span><strong>{{ state.repair_count }}</strong></div>
-          <div class="progress-track"><i :style="{ width: `${progress}%` }"></i></div>
+          <div class="progress-track" :class="{ 'is-active': progressActive }" role="progressbar" aria-label="検証進捗" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="progress"><i :style="{ width: `${progress}%` }"></i></div>
         </section>
 
         <section v-if="state.status === 'reviewing_scenarios' && review" class="review-layout">
@@ -238,13 +282,52 @@ onUnmounted(stopPolling)
             <Activity :size="21" /><div><strong>{{ artifacts.result_analyses.at(-1)?.summary }}</strong><p>{{ artifacts.result_analyses.at(-1)?.recommendation }}</p></div><span>{{ Math.round((artifacts.result_analyses.at(-1)?.confidence ?? 0) * 100) }}%</span>
           </div>
           <div class="result-metrics"><div><span>テストケース</span><strong>{{ artifacts?.testcases.length ?? 0 }}</strong></div><div><span>実行ラウンド</span><strong>{{ artifacts?.execution_log_paths.length ?? 0 }}</strong></div><div><span>自動修復</span><strong>{{ state.repair_count }}</strong></div></div>
+          <div class="audit-grid">
+            <section class="audit-list">
+              <h2>実行ラウンド</h2>
+              <article v-for="item in artifacts?.execution_rounds" :key="item.round_number">
+                <span>ROUND {{ item.round_number }}</span>
+                <strong :class="item.verdict.toLowerCase()">{{ item.verdict }}</strong>
+                <small>ケース版 {{ item.testcase_revision }}</small>
+                <small>OK {{ item.counts.passed }} / NG {{ item.counts.failed }} / 実行不能 {{ item.counts.unable }}</small>
+              </article>
+            </section>
+            <section class="audit-list">
+              <h2>テストケース版</h2>
+              <article v-for="item in artifacts?.testcase_revisions" :key="item.revision">
+                <span>REVISION {{ item.revision }}</span>
+                <strong>{{ item.created_by === 'ai_repair' ? 'AI修復' : '初期生成' }}</strong>
+                <small v-if="item.parent_revision">親版 {{ item.parent_revision }}</small>
+                <code>{{ item.sha256.slice(0, 12) }}</code>
+              </article>
+            </section>
+          </div>
           <label class="reason">判断理由<textarea v-model="approvalReason" rows="3" placeholder="実行判定と異なる判断をする場合は必須です"></textarea></label>
           <div class="decision-row"><button @click="approveResult('restart_from_scenarios')"><RefreshCw :size="18" />シナリオからやり直す</button><button class="danger" @click="approveResult('complete_ng')"><X :size="18" />NGで完了</button><button class="primary" @click="approveResult('complete_ok')"><Check :size="18" />OKで完了</button></div>
         </section>
 
+        <section v-else-if="state.status === 'error'" class="error-panel">
+          <X :size="38" class="error-icon" />
+          <span class="eyebrow">VERIFICATION ERROR</span>
+          <h1>検証中にエラーが発生しました</h1>
+          <div class="error-summary">
+            <strong>{{ state.error_details?.code ?? 'INTERNAL_ERROR' }}</strong>
+            <p>{{ state.error_details?.message ?? state.error ?? '原因を特定できませんでした。' }}</p>
+          </div>
+          <div v-if="validationIssues.length" class="validation-issues">
+            <article v-for="(issue, index) in validationIssues" :key="`${issue.field}-${index}`">
+              <div><span>{{ issue.code }}</span><code>{{ issue.field }}</code></div>
+              <p>{{ issue.message }}</p>
+              <small v-if="issue.received !== undefined">受信値: {{ JSON.stringify(issue.received) }}</small>
+            </article>
+          </div>
+          <p v-if="errorReason" class="error-fallback">詳細: {{ errorReason }}</p>
+          <p v-else-if="!validationIssues.length" class="error-fallback">{{ state.error }}</p>
+        </section>
+
         <section v-else class="running-panel">
-          <Activity :size="38" class="pulse" /><span class="eyebrow">PROCESSING</span><h1>{{ terminal ? '検証が完了しました' : '検証を進めています' }}</h1><p>{{ state.remote_phase || state.status }}</p>
-          <div class="large-progress"><i :style="{ width: `${progress}%` }"></i></div>
+          <Activity :size="38" class="pulse" /><span class="eyebrow">PROCESSING</span><h1>{{ phase.title }}</h1><p>{{ state.remote_phase || phase.detail }}</p>
+          <div class="large-progress" :class="{ 'is-active': progressActive }" role="progressbar" aria-label="検証進捗" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="progress"><i :style="{ width: `${progress}%` }"></i></div>
           <button v-if="terminal" class="secondary" @click="state = undefined; verificationId = ''">新しい検証を開始</button>
         </section>
       </template>

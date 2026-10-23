@@ -1,9 +1,41 @@
 import json
+import time
+from collections.abc import Callable
 from pathlib import Path
+from uuid import uuid4
 
 from exmgai import Client
+from openai import APIConnectionError, APITimeoutError
 from src.schemas.scenario import Scenario
 from src.schemas.testcase import Testcases
+
+
+GENERATION_TIMEOUT_SECONDS = 120.0
+GENERATION_RETRY_LIMIT = 2
+GENERATION_DEADLINE_SECONDS = 15 * 60
+
+
+class TestcaseGenerationError(Exception):
+    def __init__(
+        self, scenario_number: int, cause: Exception, attempts: int, retryable: bool
+    ):
+        message = f'シナリオ{scenario_number}のテストケース生成が{attempts}回失敗しました'
+        super().__init__(message)
+        self.code = 'TESTCASE_GENERATION_FAILED'
+        self.message = message
+        self.retryable = retryable
+        self.details = {
+            'scenario_number': scenario_number,
+            'attempts': attempts,
+            'reason': str(cause),
+        }
+
+
+class TestcaseGenerationTimeout(TimeoutError):
+    code = 'TESTCASE_GENERATION_TIMEOUT'
+    message = 'テストケース生成が15分の上限を超えました'
+    retryable = True
+    details = None
 
 
 CREATE_PROMPT = """\
@@ -13,6 +45,7 @@ CREATE_PROMPT = """\
 ## 指示
 - テストシナリオの summary と viewpoints を網羅するテストケースを作成してください。
 - 各 viewpoint に対して、1つ以上のテストケースを作成してください。
+- 各テストケースの viewpoint_ids には、対応するテストシナリオの観点IDを設定してください。
 - テストケースはインターフェース資料に記載された構造・フィールド・値の仕様に厳密に準拠してください。
 - 具体的な値 (温度、水量、時間、状態名など) を設定してください。
 - 境界値や異常系も viewpoints に含まれている場合は適切にテストケース化してください。
@@ -74,35 +107,132 @@ REPAIR_PROMPT = """\
 """
 
 
+VALIDATION_REPAIR_PROMPT = """\
+あなたはシミュレーション用テストケースを修正するテストエンジニアです。
+MCPスキーマ検証エラーに基づき、不正な項目だけを修正してください。
+
+## 指示
+- 全テストケースを含む修正後の完全な一覧を返してください。
+- エラーに関係しないテストケースの内容は変更しないでください。
+- JSONパス、受信値、エラーメッセージをすべて考慮してください。
+- インターフェース資料の構造、フィールド、値に厳密に準拠してください。
+
+# 現在のテストケース
+{testcases}
+
+# MCPスキーマ検証エラー
+{errors}
+
+# インターフェース資料
+{api_doc}
+"""
+
+
 class TestcaseCreator:
 
-    def __init__(self, api_doc_path: str | Path):
-        self.api_doc_path = Path(api_doc_path)
-        self._api_doc = self.api_doc_path.read_text(encoding='utf-8')
+    def __init__(self, api_doc: str):
+        if not api_doc.strip():
+            raise ValueError('MCPから取得したI/F資料が空です')
+        self._api_doc = api_doc
 
-    def generate(self, scenario_path: str | Path) -> list[list[dict]]:
+    def generate(
+        self,
+        scenario_path: str | Path,
+        progress: Callable[[int, int], None] | None = None,
+        canceled: Callable[[], bool] | None = None,
+        checkpoint_path: Path | None = None,
+    ) -> list[list[dict]]:
         """シナリオごとにテストケースを生成し、シナリオ単位のリストで返す。"""
         scenario_path = Path(scenario_path)
         scenarios = self._load_scenarios(scenario_path)
 
         all_groups: list[list[dict]] = []
-        client = Client('gpt-5.4')
+        client = self._generation_client()
+        deadline = time.monotonic() + GENERATION_DEADLINE_SECONDS
+        self._notify(progress, 0, len(scenarios))
 
         for i, item in enumerate(scenarios, start=1):
+            self._check_generation(canceled, deadline)
             scenario = Scenario.model_validate(item)
             prompt = CREATE_PROMPT.format(
                 scenario=json.dumps(item, ensure_ascii=False, indent=2),
                 api_doc=self._api_doc,
             )
 
-            response = client.chat.create(prompt, response_format=Testcases)
+            response = self._generate_scenario(
+                client, prompt, canceled, deadline, i
+            )
             generated = Testcases.model_validate(response.content)
-            result = [item.model_dump(mode='json') for item in generated.items]
+            result = [
+                {
+                    **testcase.model_dump(mode='json', exclude_none=True),
+                    'testcase_id': str(uuid4()),
+                    'scenario_id': scenario.scenario_id,
+                    'viewpoint_ids': testcase.viewpoint_ids or scenario.viewpoint_ids,
+                }
+                for testcase in generated.items
+            ]
             all_groups.append(result)
+            self._write_checkpoint(checkpoint_path, all_groups, i, len(scenarios))
+            self._notify(progress, i, len(scenarios))
 
             print(f'シナリオ {i} ({scenario.summary[:30]}...) → {len(result)} テストケース生成')
 
         return all_groups
+
+    @staticmethod
+    def _generation_client():
+        client = Client('gpt-6-luna')
+        provider = getattr(client, '_provider', None)
+        sdk_client = getattr(provider, '_client', None)
+        if sdk_client is not None and hasattr(sdk_client, 'with_options'):
+            provider._client = sdk_client.with_options(
+                timeout=GENERATION_TIMEOUT_SECONDS, max_retries=0
+            )
+        return client
+
+    @staticmethod
+    def _generate_scenario(client, prompt, canceled, deadline, scenario_number):
+        for attempt in range(GENERATION_RETRY_LIMIT + 1):
+            TestcaseCreator._check_generation(canceled, deadline)
+            try:
+                return client.chat.create(prompt, response_format=Testcases)
+            except Exception as error:
+                retryable = TestcaseCreator._is_retryable(error)
+                if not retryable or attempt == GENERATION_RETRY_LIMIT:
+                    raise TestcaseGenerationError(
+                        scenario_number, error, attempt + 1, retryable
+                    ) from error
+
+    @staticmethod
+    def _is_retryable(error: Exception) -> bool:
+        status_code = getattr(error, 'status_code', None)
+        if status_code is not None:
+            return status_code == 429 or status_code >= 500
+        return isinstance(
+            error, (TimeoutError, ConnectionError, APITimeoutError, APIConnectionError)
+        )
+
+    @staticmethod
+    def _check_generation(canceled, deadline):
+        if canceled and canceled():
+            raise RuntimeError('テストケース生成がキャンセルされました')
+        if time.monotonic() >= deadline:
+            raise TestcaseGenerationTimeout
+
+    @staticmethod
+    def _notify(progress, completed, total):
+        if progress:
+            progress(completed, total)
+
+    @staticmethod
+    def _write_checkpoint(path, groups, completed, total):
+        if path is None:
+            return
+        payload = {'completed': completed, 'total': total, 'groups': groups}
+        path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8'
+        )
 
     def describe(self, scenario_path: str | Path, testcase_groups: list[list[dict]]) -> str:
         """シナリオとテストケースグループの対応からMarkdown記述を生成する。"""
@@ -110,7 +240,7 @@ class TestcaseCreator:
         scenarios = self._load_scenarios(scenario_path)
 
         md_parts: list[str] = []
-        client = Client('gpt-5.4')
+        client = Client('gpt-6-luna')
 
         for i, (item, group) in enumerate(zip(scenarios, testcase_groups), start=1):
             scenario = Scenario.model_validate(item)
@@ -137,11 +267,43 @@ class TestcaseCreator:
             analysis=json.dumps(analysis, ensure_ascii=False, indent=2),
             api_doc=self._api_doc,
         )
-        response = Client('gpt-5.4').chat.create(
+        response = Client('gpt-6-luna').chat.create(
             prompt, response_format=Testcases
         )
         repaired = Testcases.model_validate(response.content)
-        return [item.model_dump(mode='json') for item in repaired.items]
+        items = [item.model_dump(mode='json', exclude_none=True) for item in repaired.items]
+        return self._preserve_traceability(testcases, items)
+
+    def repair_validation_errors(
+        self, testcases: list[dict], errors: list[dict]
+    ) -> list[dict]:
+        prompt = VALIDATION_REPAIR_PROMPT.format(
+            testcases=json.dumps(testcases, ensure_ascii=False, indent=2),
+            errors=json.dumps(errors, ensure_ascii=False, indent=2),
+            api_doc=self._api_doc,
+        )
+        response = Client('gpt-6-luna').chat.create(
+            prompt, response_format=Testcases
+        )
+        repaired = Testcases.model_validate(response.content)
+        items = [item.model_dump(mode='json', exclude_none=True) for item in repaired.items]
+        return self._preserve_traceability(testcases, items)
+
+    @staticmethod
+    def _preserve_traceability(
+        current: list[dict], repaired: list[dict]
+    ) -> list[dict]:
+        by_name = {item.get('name'): item for item in current}
+        for index, testcase in enumerate(repaired):
+            previous = by_name.get(testcase.get('name'))
+            if previous is None and index < len(current):
+                previous = current[index]
+            if previous is None:
+                continue
+            for field in ('testcase_id', 'scenario_id', 'viewpoint_ids'):
+                if field in previous:
+                    testcase[field] = previous[field]
+        return repaired
 
     @staticmethod
     def _extract_list(data: list | dict) -> list[dict]:

@@ -2,6 +2,7 @@
 id = 'local'
 name = 'Local command runner'
 enabled = true
+resource_url = 'http://127.0.0.1:8001/mcp'
 command = [
     '{product_path}',
     '--testcase', '{testcase_path}',

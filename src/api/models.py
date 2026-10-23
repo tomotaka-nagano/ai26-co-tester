@@ -6,12 +6,16 @@ from typing import Any
 
 from pydantic import BaseModel, Field, HttpUrl, model_validator
 
+from src.schemas.testcase import Testcase
+
 
 class VerificationStatus(StrEnum):
     ACCEPTED = 'accepted'
     GENERATING_SCENARIOS = 'generating_scenarios'
     REVIEWING_SCENARIOS = 'reviewing_scenarios'
     GENERATING_TESTCASES = 'generating_testcases'
+    VALIDATING_TESTCASES = 'validating_testcases'
+    REPAIRING_GENERATED_TESTCASES = 'repairing_generated_testcases'
     AWAITING_APPROVAL = 'awaiting_approval'
     UPLOADING_PRODUCT = 'uploading_product'
     EXECUTING_TESTS = 'executing_tests'
@@ -65,9 +69,7 @@ class SourceDocument(BaseModel):
 class VerificationCreate(BaseModel):
     workflow_step_id: str = Field(min_length=1)
     requirements: ArtifactReference | None = None
-    design: ArtifactReference | None = None
     source_documents: list[SourceDocument] = Field(default_factory=list)
-    interface_spec: ArtifactReference | None = None
     product: ArtifactReference
     test_environment_id: str = Field(min_length=1)
     idempotency_key: str = Field(min_length=1, max_length=200)
@@ -81,8 +83,6 @@ class VerificationCreate(BaseModel):
     def validate_inputs(self) -> VerificationCreate:
         if not self.requirements and not self.source_documents:
             raise ValueError('requirements または source_documents が必要です')
-        if not self.design and not self.interface_spec:
-            raise ValueError('design または interface_spec が必要です')
         return self
 
 
@@ -145,6 +145,20 @@ class ScenarioReview(BaseModel):
     proposals: list[ScenarioProposal] = Field(default_factory=list)
 
 
+class TestcaseValidationIssue(BaseModel):
+    code: str
+    field: str
+    message: str
+    received: Any = None
+
+
+class VerificationErrorDetail(BaseModel):
+    code: str
+    message: str
+    retryable: bool = False
+    details: Any = None
+
+
 class VerificationState(VerificationAccepted):
     workflow_step_id: str
     progress: Progress
@@ -154,6 +168,7 @@ class VerificationState(VerificationAccepted):
     max_rounds: int = 1
     repair_count: int = 0
     error: str | None = None
+    error_details: VerificationErrorDetail | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -170,6 +185,12 @@ class AgentDecision(BaseModel):
     testcases: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class AgentDecisionResponse(BaseModel):
+    continue_verification: bool
+    reason: str
+    testcases: list[Testcase] = Field(default_factory=list)
+
+
 class ResultAnalysis(BaseModel):
     classification: FailureClassification
     summary: str
@@ -178,6 +199,31 @@ class ResultAnalysis(BaseModel):
     affected_testcases: list[str] = Field(default_factory=list)
     confidence: float = Field(ge=0, le=1)
     recommendation: str
+
+
+class TestcaseRevision(BaseModel):
+    revision: int
+    parent_revision: int | None = None
+    path: str
+    sha256: str
+    created_by: str
+    created_at: datetime
+
+
+class ExecutionRound(BaseModel):
+    round_number: int
+    testcase_revision: int
+    remote_test_id: str | None = None
+    verdict: Verdict
+    counts: TestCounts
+    log_path: str
+    created_at: datetime
+
+
+class ResultAnalysisRecord(BaseModel):
+    round_number: int
+    analysis: ResultAnalysis
+    created_at: datetime
 
 
 class VerificationResult(BaseModel):
@@ -207,15 +253,22 @@ class ResultApproval(BaseModel):
 
 class ArtifactBundle(BaseModel):
     verification_id: str
+    source_manifest_path: str | None = None
+    source_manifest: list[dict[str, Any]] = Field(default_factory=list)
     scenarios_path: str | None = None
     scenarios: list[dict[str, Any]] = Field(default_factory=list)
     testcases_path: str
     testcases: list[dict[str, Any]]
+    testcase_validation_paths: list[str] = Field(default_factory=list)
+    testcase_validations: list[dict[str, Any]] = Field(default_factory=list)
     execution_log_path: str | None = None
     execution_log: str | None = None
     execution_log_paths: list[str] = Field(default_factory=list)
     result_analysis_log_path: str | None = None
     result_analyses: list[ResultAnalysis] = Field(default_factory=list)
+    testcase_revisions: list[TestcaseRevision] = Field(default_factory=list)
+    execution_rounds: list[ExecutionRound] = Field(default_factory=list)
+    result_analysis_records: list[ResultAnalysisRecord] = Field(default_factory=list)
     llm_judgment_log_path: str
     llm_judgments: list[dict[str, Any]]
     agent_decision_log_path: str | None = None

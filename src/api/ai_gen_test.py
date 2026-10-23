@@ -12,10 +12,13 @@ import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
+from src.schemas.testcase import executable_testcase
+
 
 MAX_BLOB_BYTES = 1024 * 1024
 TERMINAL_STATUSES = {'completed', 'failed', 'cancelled', 'expired'}
 SOURCE_SUFFIXES = {'.cpp', '.h', '.hpp'}
+TEST_CASE_RULES_URI = 'pot-sim://docs/test-case-rules'
 
 
 class AiGenTestError(Exception):
@@ -28,6 +31,7 @@ class AiGenTestError(Exception):
     ):
         super().__init__(f'{code}: {message}')
         self.code = code
+        self.message = message
         self.retryable = retryable
         self.details = details
 
@@ -104,12 +108,21 @@ class AiGenTestClient:
             await self._stack.aclose()
 
     async def read_rules(self) -> str:
-        result = await self._require_session().read_resource(
-            'pot-sim://docs/test-case-rules'
-        )
+        return await self.read_resource(TEST_CASE_RULES_URI)
+
+    async def read_resource(self, uri: str) -> str:
+        result = await self._require_session().read_resource(uri)
         return '\n'.join(
             str(getattr(content, 'text', '')) for content in result.contents
         )
+
+    async def validate_test_case(self, test_case: dict[str, Any]) -> dict[str, Any]:
+        response = await self.call('validate_test_case', {'test_case': test_case})
+        if not isinstance(response.get('valid'), bool):
+            raise AiGenTestError(
+                'INVALID_RESPONSE', 'validate_test_case の応答に valid がありません'
+            )
+        return response
 
     async def upload_source(self, bundle: SourceBundle) -> str:
         prepared = await self.call('prepare_source_upload', {'manifest': bundle.manifest})
@@ -184,6 +197,30 @@ class AiGenTestClient:
         return self._session
 
 
+def read_mcp_resource(url: str, uri: str, timeout_seconds: float) -> str:
+    return anyio.run(_read_mcp_resource, url, uri, timeout_seconds)
+
+
+def validate_mcp_test_case(
+    url: str, test_case: dict[str, Any], timeout_seconds: float
+) -> dict[str, Any]:
+    return anyio.run(_validate_mcp_test_case, url, test_case, timeout_seconds)
+
+
+async def _read_mcp_resource(
+    url: str, uri: str, timeout_seconds: float
+) -> str:
+    async with AiGenTestClient(url, timeout_seconds) as client:
+        return await client.read_resource(uri)
+
+
+async def _validate_mcp_test_case(
+    url: str, test_case: dict[str, Any], timeout_seconds: float
+) -> dict[str, Any]:
+    async with AiGenTestClient(url, timeout_seconds) as client:
+        return await client.validate_test_case(test_case)
+
+
 class AgenticTestRunner:
     def __init__(self, resolver: Any):
         self.resolver = resolver
@@ -237,7 +274,12 @@ class AgenticTestRunner:
             source_uploaded(source_set_id)
             for round_number in range(1, config.max_rounds + 1):
                 result = await client.run_test(
-                    {'scenarios': current_testcases},
+                    {
+                        'scenarios': [
+                            executable_testcase(testcase)
+                            for testcase in current_testcases
+                        ]
+                    },
                     source_set_id,
                     config.poll_interval_seconds,
                     canceled,
@@ -249,7 +291,7 @@ class AgenticTestRunner:
                 if round_number == config.max_rounds:
                     decisions.append(self._limit_decision(round_number))
                     break
-                decision = decide(rules, all_testcases, results)
+                decision = await anyio.to_thread.run_sync(decide, rules, all_testcases, results)
                 decision_data = decision.model_dump(mode='json')
                 decision_data['round'] = round_number
                 decisions.append(decision_data)

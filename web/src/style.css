@@ -26,7 +26,7 @@ h1,h2,h3,p { margin:0; }
 .job-meta .icon-button { position:absolute; right:5px; bottom:8px; }
 .workspace { min-width:0; padding:28px 32px 48px; }
 .error-banner { padding:11px 14px; margin-bottom:16px; border-left:4px solid var(--red); background:#fae9e7; color:#712a25; }
-.setup-panel,.result-panel,.running-panel { max-width:940px; margin:28px auto; }
+.setup-panel,.result-panel,.running-panel,.error-panel { max-width:940px; margin:28px auto; }
 .section-heading { margin-bottom:28px; }
 .section-heading h1,.running-panel h1 { margin:4px 0 7px; font-size:30px; line-height:1.2; }
 .section-heading p,.running-panel p { color:var(--muted); }
@@ -44,7 +44,8 @@ button { border:1px solid #bfc9c1; border-radius:4px; background:white; padding:
 .status-strip>div:not(.progress-track) { padding:13px 16px 17px; border-right:1px solid var(--line); }
 .status-strip span,.result-metrics span { display:block; font-size:11px; color:var(--muted); margin-bottom:3px; }
 .progress-track { position:absolute; bottom:0; left:0; right:0; height:4px; background:#e6ebe7; }
-.progress-track i,.large-progress i { display:block; height:100%; background:#55a77f; transition:width .35s ease; }
+.progress-track i,.large-progress i { display:block; position:relative; height:100%; overflow:hidden; background:#55a77f; transition:width .35s ease; }
+.is-active i::after { content:""; position:absolute; inset:0; width:42%; background:linear-gradient(90deg,transparent,#d7f05a,transparent); animation:progress-sweep 1.4s ease-in-out infinite; }
 .review-layout { display:grid; grid-template-columns:minmax(0,1.35fr) minmax(330px,.65fr); min-height:calc(100vh - 150px); background:white; border:1px solid var(--line); }
 .scenario-pane,.conversation-pane { padding:22px; min-width:0; }
 .conversation-pane { border-left:1px solid var(--line); background:#fafbf9; }
@@ -72,8 +73,16 @@ button { border:1px solid #bfc9c1; border-radius:4px; background:white; padding:
 .analysis { display:grid; grid-template-columns:28px 1fr auto; gap:10px; align-items:start; padding:16px; background:#edf5f1; border-left:4px solid var(--green); }
 .analysis p { color:var(--muted); font-size:12px; margin-top:4px; }.analysis>span { font-weight:800; color:var(--green); }
 .result-metrics { display:grid; grid-template-columns:repeat(3,1fr); margin:22px 0; border:1px solid var(--line); }.result-metrics>div { padding:15px; border-right:1px solid var(--line); }.result-metrics strong { font-size:22px; }
+.audit-grid { display:grid; grid-template-columns:1fr 1fr; gap:24px; margin:22px 0; }
+.audit-list h2 { font-size:14px; margin-bottom:8px; }
+.audit-list article { display:grid; grid-template-columns:auto 1fr; gap:3px 12px; padding:10px 0; border-top:1px solid var(--line); }
+.audit-list article>span { font-size:10px; color:var(--muted); font-weight:800; }
+.audit-list article>strong { justify-self:end; font-size:12px; }.audit-list article>strong.pass { color:var(--green); }.audit-list article>strong.fail { color:var(--red); }
+.audit-list article>small,.audit-list article>code { font-size:11px; color:var(--muted); }
 .reason { margin:20px 0; }.decision-row { display:flex; justify-content:flex-end; gap:10px; flex-wrap:wrap; }
 .running-panel { text-align:center; padding:90px 20px; }.pulse { color:var(--green); animation:pulse 1.6s infinite; }.large-progress { max-width:500px; height:7px; margin:28px auto; background:#dce3dd; }.large-progress i { background:var(--green); }
+.error-panel { padding:38px; background:white; border:1px solid #d6a39f; border-top:4px solid var(--red); }.error-panel h1 { margin:5px 0 22px; font-size:26px; }.error-icon { color:var(--red); }.error-summary { padding:16px; background:#fae9e7; }.error-summary strong { color:var(--red); }.error-summary p { margin-top:5px; color:#65322e; }.validation-issues { margin-top:20px; border-top:1px solid var(--line); }.validation-issues article { padding:14px 4px; border-bottom:1px solid var(--line); overflow-wrap:anywhere; }.validation-issues article>div { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }.validation-issues span { padding:3px 6px; background:#fae9e7; color:var(--red); font-size:10px; font-weight:800; }.validation-issues code { color:#445049; font-size:12px; }.validation-issues p { margin:7px 0 4px; }.validation-issues small,.error-fallback { color:var(--muted); }
 @keyframes pulse { 50% { opacity:.35; transform:scale(.92); } }
+@keyframes progress-sweep { from { transform:translateX(-100%); } to { transform:translateX(240%); } }
 @media (max-width:900px) { .shell { grid-template-columns:1fr; grid-template-rows:58px auto 1fr; }.topbar { grid-column:1; }.rail { display:flex; overflow-x:auto; padding:8px; border-right:0; border-bottom:1px solid var(--line); }.rail-heading,.job-meta { display:none; }.step { min-width:180px; min-height:48px; }.workspace { padding:18px; }.review-layout { grid-template-columns:1fr; }.conversation-pane { border-left:0; border-top:1px solid var(--line); }.status-strip { grid-template-columns:1fr 1fr; }.setup-panel { margin:8px auto; } }
-@media (max-width:560px) { .topbar span { display:none; }.workspace { padding:12px; }.setup-form { grid-template-columns:1fr; padding:16px; }.wide { grid-column:1; }.review-layout { border-left:0; border-right:0; }.scenario-pane,.conversation-pane { padding:16px; }.status-strip { grid-template-columns:1fr 1fr; }.status-strip>div:not(.progress-track) { padding:10px; }.result-panel { padding:18px; }.result-metrics { grid-template-columns:1fr; }.result-metrics>div { border-right:0; border-bottom:1px solid var(--line); }.decision-row button { width:100%; } }
+@media (max-width:560px) { .topbar span { display:none; }.workspace { padding:12px; }.setup-form { grid-template-columns:1fr; padding:16px; }.wide { grid-column:1; }.review-layout { border-left:0; border-right:0; }.scenario-pane,.conversation-pane { padding:16px; }.status-strip { grid-template-columns:1fr 1fr; }.status-strip>div:not(.progress-track) { padding:10px; }.result-panel,.error-panel { padding:18px; }.result-metrics,.audit-grid { grid-template-columns:1fr; }.result-metrics>div { border-right:0; border-bottom:1px solid var(--line); }.decision-row button { width:100%; } }

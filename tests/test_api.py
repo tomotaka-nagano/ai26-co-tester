@@ -8,15 +8,22 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from src.api.app import create_app
-from src.api.execution import EnvironmentRegistry
+from src.api.execution import ArtifactResolver, EnvironmentRegistry, GenerationPipeline
 from src.api.models import TestCounts as Counts
-from src.api.models import FailureClassification, ResultAnalysis, Verdict
+from src.api.models import (
+    FailureClassification,
+    ResultAnalysis,
+    VerificationCreate,
+    Verdict,
+)
 from src.api.repository import VerificationRepository
 from src.api.service import VerificationService
 
 
 class FakePipeline:
-    def generate(self, _request, work_dir: Path) -> dict[str, str]:
+    def generate(
+        self, _request, work_dir: Path, _progress=None, _canceled=None
+    ) -> dict[str, str]:
         work_dir.mkdir(parents=True, exist_ok=True)
         scenarios = work_dir / 'scenarios.json'
         testcases = work_dir / 'testcases.json'
@@ -50,11 +57,24 @@ class FakePipeline:
         }
 
     def generate_testcases(
-        self, _request, work_dir: Path, _scenario_path: Path
+        self,
+        _request,
+        work_dir: Path,
+        _scenario_path: Path,
+        _progress=None,
+        _canceled=None,
     ) -> dict[str, str]:
         testcases = work_dir / 'testcases.json'
         testcases.write_text('[{"name": "case-1"}]', encoding='utf-8')
         return {'testcases_path': str(testcases)}
+
+    def validate_testcases(self, _request, _testcases) -> dict:
+        return {'valid': True, 'errors': []}
+
+    def repair_testcase_schema(
+        self, _request, testcases, _errors, _work_dir
+    ) -> list[dict]:
+        return testcases
 
     def refine_scenarios(
         self, _request, scenarios: list[dict], _history: list[dict], message: str
@@ -84,8 +104,37 @@ class FakePipeline:
             recommendation='case-1を修正する',
         )
 
-    def repair_testcases(self, _request, testcases, _analysis) -> list[dict]:
+    def repair_testcases(
+        self, _request, testcases, _analysis, _work_dir
+    ) -> list[dict]:
         return [{**testcase, 'repaired': True} for testcase in testcases]
+
+
+class SchemaRepairPipeline(FakePipeline):
+    def __init__(self, invalid_attempts: int):
+        self.invalid_attempts = invalid_attempts
+        self.validation_count = 0
+        self.schema_repair_count = 0
+
+    def validate_testcases(self, _request, _testcases) -> dict:
+        self.validation_count += 1
+        if self.validation_count > self.invalid_attempts:
+            return {'valid': True, 'errors': []}
+        return {
+            'valid': False,
+            'errors': [{
+                'code': 'INVALID_SCHEMA',
+                'field': '$.scenarios[0].steps[0].trigger.condition',
+                'message': 'Extra inputs are not permitted',
+                'received': None,
+            }],
+        }
+
+    def repair_testcase_schema(
+        self, _request, testcases, _errors, _work_dir
+    ) -> list[dict]:
+        self.schema_repair_count += 1
+        return [{**testcase, 'schema_repaired': self.schema_repair_count} for testcase in testcases]
 
 
 class FakeRunner:
@@ -156,10 +205,13 @@ class ApiTest(unittest.TestCase):
         self.root = root
         environment_path = root / 'environments.toml'
         environment_path.write_text(
-            "[[environments]]\nid = 'local'\nname = 'Local'\ncommand = ['unused']\n",
+            "[[environments]]\nid = 'local'\nname = 'Local'\n"
+            "resource_url = 'http://127.0.0.1:8001/mcp'\n"
+            "command = ['unused']\n",
             encoding='utf-8',
         )
         repository = VerificationRepository(root / 'jobs.db')
+        self.repository = repository
         environments = EnvironmentRegistry(environment_path, repository)
         self.environments = environments
         service = VerificationService(
@@ -170,7 +222,6 @@ class ApiTest(unittest.TestCase):
         self.payload = {
             'workflow_step_id': 'step-1',
             'requirements': {'path': 'requirements.md'},
-            'design': {'path': 'design.md'},
             'product': {'path': 'product.exe'},
             'test_environment_id': 'local',
             'idempotency_key': 'key-1',
@@ -199,11 +250,34 @@ class ApiTest(unittest.TestCase):
         ).json()
         self.assertEqual('case-1', artifacts['testcases'][0]['name'])
 
+    def test_state_normalizes_legacy_null_error_code(self):
+        self.payload['require_approval'] = True
+        verification_id = self.client.post('/verifications', json=self.payload).json()[
+            'verification_id'
+        ]
+        self._wait_for(verification_id, 'awaiting_approval')
+        self.repository.update(
+            verification_id,
+            status='error',
+            error='generation failed',
+            error_details_json={
+                'code': None,
+                'message': 'generation failed',
+                'retryable': False,
+                'details': None,
+            },
+        )
+
+        response = self.client.get(f'/verifications/{verification_id}')
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual('INTERNAL_ERROR', response.json()['error_details']['code'])
+
     def test_verification_accepts_typed_source_documents(self):
         payload = {
             key: value
             for key, value in self.payload.items()
-            if key not in {'requirements', 'design'}
+            if key != 'requirements'
         }
         payload['source_documents'] = [
             {
@@ -217,11 +291,43 @@ class ApiTest(unittest.TestCase):
                 'artifact': {'path': 'change-spec.md'},
             },
         ]
-        payload['interface_spec'] = {'path': 'simulator-api'}
-
         response = self.client.post('/verifications', json=payload)
         self.assertEqual(202, response.status_code)
         self._wait_for(response.json()['verification_id'], 'completed')
+
+    def test_test_case_rules_are_snapshotted_from_mcp_resource(self):
+        requirement = self.root / 'requirements.md'
+        requirement.write_text('requirement', encoding='utf-8')
+        calls = []
+
+        def provider(environment_id):
+            calls.append(environment_id)
+            return 'pot-sim://docs/test-case-rules', 'api contract'
+
+        pipeline = GenerationPipeline(ArtifactResolver(self.root), provider)
+        verification = VerificationCreate(
+            workflow_step_id='snapshot',
+            requirements={'path': str(requirement)},
+            product={'path': str(self.root)},
+            test_environment_id='local',
+            idempotency_key='snapshot-key',
+        )
+        work_dir = self.root / 'mcp-resource'
+        pipeline._snapshot_inputs(verification, work_dir)
+
+        first = pipeline._interface_document(verification, work_dir)
+        second = pipeline._interface_document(verification, work_dir)
+        manifest = json.loads(
+            (work_dir / 'source-manifest.json').read_text(encoding='utf-8')
+        )
+
+        self.assertEqual('api contract', first)
+        self.assertEqual(first, second)
+        self.assertEqual(['local'], calls)
+        self.assertEqual(
+            'pot-sim://docs/test-case-rules', manifest[-1]['source_uri']
+        )
+        self.assertEqual(64, len(manifest[-1]['sha256']))
 
     def test_approval_and_rerun(self):
         self.payload['require_approval'] = True
@@ -413,8 +519,75 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(2, len(artifacts['execution_log_paths']))
         self.assertEqual(1, len(artifacts['result_analyses']))
         self.assertTrue(artifacts['testcases'][0]['repaired'])
+        revisions = artifacts['testcase_revisions']
+        self.assertEqual(2, len(revisions))
+        self.assertEqual('ai_generation', revisions[0]['created_by'])
+        self.assertEqual('ai_repair', revisions[1]['created_by'])
+        self.assertEqual(1, revisions[1]['parent_revision'])
+        self.assertNotEqual(revisions[0]['sha256'], revisions[1]['sha256'])
+        rounds = artifacts['execution_rounds']
+        self.assertEqual([1, 2], [item['round_number'] for item in rounds])
+        self.assertEqual([1, 2], [item['testcase_revision'] for item in rounds])
+        self.assertEqual(['Fail', 'Pass'], [item['verdict'] for item in rounds])
+        analyses = artifacts['result_analysis_records']
+        self.assertEqual(1, len(analyses))
+        self.assertEqual(1, analyses[0]['round_number'])
+        self.assertEqual(
+            'testcase_defect', analyses[0]['analysis']['classification']
+        )
         result = client.get(f'/verifications/{verification_id}/result').json()
         self.assertEqual('Pass', result['verdict'])
+
+    def test_schema_validation_repairs_before_execution(self):
+        pipeline = SchemaRepairPipeline(invalid_attempts=1)
+        repository = VerificationRepository(self.root / 'schema-repair.db')
+        service = VerificationService(
+            repository,
+            pipeline,
+            FakeRunner(),
+            self.environments,
+            self.root / 'schema-repair',
+        )
+        self.addCleanup(service.close)
+        client = TestClient(create_app(service))
+
+        verification_id = client.post(
+            '/verifications', json={**self.payload, 'idempotency_key': 'schema-repair'}
+        ).json()['verification_id']
+        self._wait_for_client(client, verification_id, 'completed')
+
+        self.assertEqual(2, pipeline.validation_count)
+        self.assertEqual(1, pipeline.schema_repair_count)
+        artifacts = client.get(f'/verifications/{verification_id}/artifacts').json()
+        self.assertEqual(2, len(artifacts['testcase_validations']))
+        self.assertFalse(artifacts['testcase_validations'][0]['valid'])
+        self.assertTrue(artifacts['testcase_validations'][1]['valid'])
+
+    def test_schema_validation_failure_exposes_details(self):
+        pipeline = SchemaRepairPipeline(invalid_attempts=3)
+        repository = VerificationRepository(self.root / 'schema-error.db')
+        service = VerificationService(
+            repository,
+            pipeline,
+            FakeRunner(),
+            self.environments,
+            self.root / 'schema-error',
+        )
+        self.addCleanup(service.close)
+        client = TestClient(create_app(service))
+
+        verification_id = client.post(
+            '/verifications', json={**self.payload, 'idempotency_key': 'schema-error'}
+        ).json()['verification_id']
+        state = self._wait_for_client(client, verification_id, 'error')
+
+        self.assertEqual(3, pipeline.validation_count)
+        self.assertEqual(2, pipeline.schema_repair_count)
+        self.assertEqual('INVALID_SCHEMA', state['error_details']['code'])
+        issue = state['error_details']['details'][0]
+        self.assertIn('trigger.condition', issue['field'])
+        artifacts = client.get(f'/verifications/{verification_id}/artifacts').json()
+        self.assertEqual(3, len(artifacts['testcase_validations']))
 
     def _create_scenario_review(self) -> str:
         self.payload['review_scenarios'] = True

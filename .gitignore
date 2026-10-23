@@ -1,6 +1,8 @@
 # this app.
 res/
-debug/
+debug/*
+!debug/*.cmd
+!debug/*.ps1
 
 # python
 *.py[cod]

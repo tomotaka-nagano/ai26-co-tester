@@ -21,6 +21,7 @@ export interface VerificationState {
   verification_id: string
   status: VerificationStatus
   workflow_step_id: string
+  updated_at: string
   progress: { total: number; completed: number }
   remote_phase?: string
   agent_round: number
@@ -72,8 +73,49 @@ export interface ScenarioReview {
   proposals: ScenarioProposal[]
 }
 
+export interface ResultAssertion {
+  field: string
+  op: string
+  expected: unknown
+  actual?: unknown
+  passed?: boolean
+  message?: string
+}
+
+export interface ResultStep {
+  index?: number
+  description: string
+  status?: string
+  triggered_at?: number | null
+  message?: string
+  error?: string
+  assertions?: ResultAssertion[]
+  actions?: Array<Record<string, unknown>>
+  trigger?: Record<string, unknown>
+}
+
+export interface ResultCase {
+  name?: string
+  testcase_id?: string
+  scenario_id?: string | null
+  description?: string
+  status?: string
+  error?: string
+  message?: string
+  elapsed_time?: number
+  steps?: ResultStep[]
+}
+
+export interface ExecutionEntry extends ResultCase {
+  round?: number
+  testcases?: ResultCase[]
+  result?: { scenarios?: ResultCase[] }
+}
+
 export interface ArtifactBundle {
-  testcases: Array<Record<string, unknown>>
+  scenarios?: Scenario[]
+  testcases: ResultCase[]
+  execution_logs?: Array<{ round_number: number; entries: ExecutionEntry[] }>
   execution_log_paths: string[]
   testcase_validation_paths: string[]
   testcase_validations: Array<Record<string, unknown>>
@@ -102,7 +144,22 @@ export interface ArtifactBundle {
   }>
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export interface FeedbackReportState {
+  report_id: string
+  verification_id: string
+  status: 'generating' | 'completed' | 'failed'
+  created_at: string
+  finished_at: string | null
+  source_updated_at: string
+  source_status: VerificationStatus
+  cycle_number: number
+  snapshot_sha256: string | null
+  error: string | null
+  progress_message?: string | null
+  stale: boolean
+}
+
+async function checkedResponse(path: string, init?: RequestInit): Promise<Response> {
   const response = await fetch(path, {
     ...init,
     headers: { 'Content-Type': 'application/json', ...init?.headers },
@@ -111,7 +168,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const error = await response.json().catch(() => ({ detail: response.statusText }))
     throw new Error(error.detail ?? 'API request failed')
   }
-  return response.json() as Promise<T>
+  return response
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  return (await checkedResponse(path, init)).json() as Promise<T>
 }
 
 export const api = {
@@ -150,5 +211,17 @@ export const api = {
   },
   artifacts(id: string) {
     return request<ArtifactBundle>(`/verifications/${id}/artifacts`)
+  },
+  feedbackReports(id: string) {
+    return request<FeedbackReportState[]>(`/verifications/${id}/feedback-reports`)
+  },
+  createFeedbackReport(id: string) {
+    return request<FeedbackReportState>(`/verifications/${id}/feedback-reports`, { method: 'POST' })
+  },
+  async downloadFeedbackReport(id: string, reportId: string, format: 'markdown' | 'json') {
+    const response = await checkedResponse(
+      `/verifications/${id}/feedback-reports/${reportId}/download?format=${format}`,
+    )
+    return response.blob()
   },
 }

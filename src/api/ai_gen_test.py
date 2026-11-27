@@ -6,12 +6,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
 
 import anyio
 import httpx
+from jsonpointer import resolve_pointer
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
+from src.schemas.environment import EnvironmentContract, McpExecutionProfile, load_contract
 from src.schemas.testcase import executable_testcase
 
 
@@ -93,6 +96,7 @@ class AiGenTestClient:
         self.timeout_seconds = timeout_seconds
         self._stack: AsyncExitStack | None = None
         self._session: ClientSession | None = None
+        self._tool_schemas: dict[str, dict] = {}
 
     async def __aenter__(self) -> 'AiGenTestClient':
         self._stack = AsyncExitStack()
@@ -132,6 +136,89 @@ class AiGenTestClient:
         await self.call('finalize_source_upload', {'source_set_id': source_set_id})
         return source_set_id
 
+    async def prepare_profile(self, profile: McpExecutionProfile) -> None:
+        cursor = None
+        while True:
+            result = await self._require_session().list_tools(cursor=cursor)
+            for tool in result.tools:
+                EnvironmentContract._check_local_references(tool.inputSchema)
+            self._tool_schemas.update({tool.name: tool.inputSchema for tool in result.tools})
+            cursor = result.nextCursor
+            if not cursor:
+                break
+        names = [
+            profile.submit_tool, profile.validate_tool,
+            profile.status_tool, profile.result_tool, profile.cancel_tool,
+        ]
+        if profile.source_upload == 'pot-source':
+            names.extend(['prepare_source_upload', 'finalize_source_upload'])
+        missing = [name for name in names if name and name not in self._tool_schemas]
+        if missing:
+            raise AiGenTestError('INVALID_CONTRACT', f'MCPに公開されていないツールです: {missing}')
+
+    async def validate_contract_case(self, profile: McpExecutionProfile, payload: Any) -> dict:
+        if profile.validate_tool is None:
+            return {'valid': True, 'errors': []}
+        argument = profile.validation_argument or profile.payload_argument
+        response = await self.call(profile.validate_tool, {argument: payload})
+        if not isinstance(response.get('valid'), bool):
+            raise AiGenTestError('INVALID_RESPONSE', '環境の検証応答にbooleanのvalidがありません')
+        return response
+
+    async def run_contract(
+        self, contract: EnvironmentContract, testcases: list[dict], source_set_id: str | None,
+        poll_interval: float, canceled: Callable[[], bool], changed: Callable[[dict], None],
+    ) -> dict:
+        if canceled():
+            raise RemoteTestCanceled()
+        validation = contract.validate_cases(testcases)
+        if not validation['valid']:
+            raise AiGenTestError('INVALID_SCHEMA', '環境契約の検証に失敗しました', details=validation['errors'])
+        profile = contract.execution
+        if profile is None:
+            raise AiGenTestError('INVALID_CONTRACT', '実行契約がありません')
+        payload = contract.batch(testcases)
+        validated = await self.validate_contract_case(profile, payload)
+        if not validated['valid']:
+            raise AiGenTestError('INVALID_SCHEMA', '環境の事前検証に失敗しました', details=validated.get('errors'))
+        arguments = {**profile.arguments, profile.payload_argument: payload}
+        if source_set_id is not None:
+            arguments[profile.source_argument] = source_set_id
+        if canceled():
+            raise RemoteTestCanceled()
+        with anyio.fail_after(self.timeout_seconds):
+            submitted = await self.call(profile.submit_tool, arguments)
+        if profile.mode == 'sync':
+            changed({'test_id': str(uuid4()), 'status': 'completed'})
+            if canceled():
+                raise RemoteTestCanceled()
+            return profile.normalize(submitted, testcases)
+        response = await self._wait_contract(profile, submitted, poll_interval, canceled, changed)
+        return profile.normalize(response, testcases)
+
+    async def _wait_contract(self, profile, submitted, interval, canceled, changed) -> dict:
+        test_id = resolve_pointer(submitted, profile.id_pointer)
+        arguments = {profile.id_argument: test_id}
+        cancel_sent = False
+        try:
+            with anyio.fail_after(self.timeout_seconds):
+                while True:
+                    if canceled() and not cancel_sent:
+                        await self.call(profile.cancel_tool, arguments)
+                        cancel_sent = True
+                    status = await self.call(profile.status_tool, arguments)
+                    state = resolve_pointer(status, profile.status_pointer)
+                    changed({'test_id': str(test_id), 'status': state})
+                    if state in profile.terminal_statuses:
+                        if cancel_sent or state in profile.canceled_statuses:
+                            raise RemoteTestCanceled()
+                        return await self.call(profile.result_tool, arguments)
+                    await anyio.sleep(interval)
+        except TimeoutError as error:
+            if not cancel_sent:
+                await self.call(profile.cancel_tool, arguments)
+            raise AiGenTestError('REMOTE_TIMEOUT', '環境ジョブの完了待機がタイムアウトしました') from error
+
     async def run_test(
         self,
         test_case: dict[str, Any],
@@ -163,6 +250,11 @@ class AiGenTestClient:
         raise AiGenTestError('REMOTE_TIMEOUT', 'ai-gen-test の完了待機がタイムアウトしました')
 
     async def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        schema = self._tool_schemas.get(name)
+        if schema is not None:
+            errors = EnvironmentContract._errors(schema, arguments, '$/arguments')
+            if errors:
+                raise AiGenTestError('INVALID_CONTRACT', f'{name}の入力Schemaと契約が不一致です', details=errors)
         result = await self._require_session().call_tool(name, arguments)
         payload = result.structured_content
         if payload is None and result.content:
@@ -221,6 +313,16 @@ async def _validate_mcp_test_case(
         return await client.validate_test_case(test_case)
 
 
+def validate_mcp_contract_case(url: str, payload: Any, contract: EnvironmentContract, timeout: float) -> dict:
+    return anyio.run(_validate_mcp_contract_case, url, payload, contract, timeout)
+
+
+async def _validate_mcp_contract_case(url, payload, contract, timeout) -> dict:
+    async with AiGenTestClient(url, timeout) as client:
+        await client.prepare_profile(contract.execution)
+        return await client.validate_contract_case(contract.execution, payload)
+
+
 class AgenticTestRunner:
     def __init__(self, resolver: Any):
         self.resolver = resolver
@@ -262,30 +364,40 @@ class AgenticTestRunner:
         source_uploaded: Callable[[str], None],
         decide: Callable[[str, list[dict[str, Any]], list[dict[str, Any]]], Any],
     ) -> tuple[dict[str, Any], Path, Path]:
-        product_root = self.resolver.resolve(product)
-        bundle = build_source_bundle(product_root, config.base_revision)
+        contract = load_contract(work_dir)
+        profile = contract.execution if contract is not None else None
+        if getattr(config, 'backend', None) == 'mcp-contract' and profile is None:
+            raise AiGenTestError('INVALID_CONTRACT', '汎用MCP実行には固定済みのexecution契約が必要です')
+        bundle = None
+        if profile is None or profile.source_upload == 'pot-source':
+            bundle = build_source_bundle(self.resolver.resolve(product), config.base_revision)
         all_testcases = json.loads(testcases_path.read_text(encoding='utf-8'))
         current_testcases = all_testcases
         results: list[dict[str, Any]] = []
         decisions: list[dict[str, Any]] = []
         async with AiGenTestClient(config.url, config.timeout_seconds) as client:
-            rules = await client.read_rules()
-            source_set_id = await client.upload_source(bundle)
-            source_uploaded(source_set_id)
+            rules_path = work_dir / 'inputs' / 'mcp-interface.md'
+            rules = rules_path.read_text(encoding='utf-8') if rules_path.exists() else await client.read_rules()
+            if contract is not None:
+                rules = contract.prompt(rules)
+            if profile is not None:
+                await client.prepare_profile(profile)
+            source_set_id = await client.upload_source(bundle) if bundle is not None else None
+            if source_set_id is not None:
+                source_uploaded(source_set_id)
             for round_number in range(1, config.max_rounds + 1):
-                result = await client.run_test(
-                    {
-                        'scenarios': [
-                            executable_testcase(testcase)
-                            for testcase in current_testcases
-                        ]
-                    },
-                    source_set_id,
-                    config.poll_interval_seconds,
-                    canceled,
-                    status_changed,
-                )
+                if profile is not None:
+                    result = await client.run_contract(
+                        contract, current_testcases, source_set_id,
+                        config.poll_interval_seconds, canceled, status_changed,
+                    )
+                else:
+                    payload = {'scenarios': [executable_testcase(case) for case in current_testcases]}
+                    result = await client.run_test(
+                        payload, source_set_id, config.poll_interval_seconds, canceled, status_changed,
+                    )
                 result['round'] = round_number
+                result['testcases'] = self._snapshot_testcases(current_testcases, profile)
                 results.append(result)
                 progress(len(all_testcases), len(all_testcases))
                 if round_number == config.max_rounds:
@@ -312,6 +424,17 @@ class AgenticTestRunner:
         return self._summarize(results), log_path, decision_path
 
     @staticmethod
+    def _snapshot_testcases(testcases: list[dict], profile: McpExecutionProfile | None) -> list[dict]:
+        snapshot = json.loads(json.dumps(testcases))
+        if profile is None:
+            for testcase in snapshot:
+                payload = executable_testcase(testcase)
+                for field in ('description', 'steps'):
+                    if field in payload:
+                        testcase[field] = payload[field]
+        return snapshot
+
+    @staticmethod
     def _limit_decision(round_number: int) -> dict[str, Any]:
         return {
             'round': round_number,
@@ -330,7 +453,7 @@ class AgenticTestRunner:
         passed = statuses.count('passed') + statuses.count('pass')
         failed = statuses.count('failed') + statuses.count('fail') + statuses.count('timeout')
         unable = len(statuses) - passed - failed
-        verdict = 'Pass' if failed == 0 and unable == 0 else 'Fail'
+        verdict = 'Pass' if statuses and failed == 0 and unable == 0 else 'Fail'
         return {
             'verdict': verdict,
             'counts': {'passed': passed, 'failed': failed, 'unable': unable},

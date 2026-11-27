@@ -24,10 +24,10 @@ class FakeChat:
         return SimpleNamespace(content={
             'items': [{
                 'name': 'case-1',
-                'steps': [{
+                'payload_json': json.dumps({'flags': [True, False], 'optional': None, 'steps': [{
                     'description': 'start',
                     'trigger': {'type': 'time', 'seconds': 0},
-                }],
+                }]}),
             }],
         })
 
@@ -62,6 +62,8 @@ class TestTestcaseCreator(unittest.TestCase):
         self.assertEqual(chat.calls, 2)
         self.assertEqual(progress, [(0, 1), (1, 1)])
         self.assertEqual(groups[0][0]['scenario_id'], 'scenario-1')
+        self.assertIs(groups[0][0]['payload']['flags'][0], True)
+        self.assertIsNone(groups[0][0]['payload']['optional'])
         self.assertEqual(json.loads(checkpoint.read_text())['completed'], 1)
 
     def test_generate_stops_after_three_attempts(self):
@@ -75,6 +77,18 @@ class TestTestcaseCreator(unittest.TestCase):
         self.assertEqual(chat.calls, 3)
         self.assertEqual(raised.exception.code, 'TESTCASE_GENERATION_FAILED')
         self.assertEqual(raised.exception.details['attempts'], 3)
+
+    @patch('src.creators.testcase_creator.Client')
+    def test_both_repair_paths_preserve_payload_types_and_traceability(self, client):
+        client.return_value.chat = FakeChat()
+        original = [{'name': 'case-1', 'testcase_id': 'stable-id', 'scenario_id': 's1', 'viewpoint_ids': ['v1']}]
+        creator = Creator('network API')
+        results = [creator.repair(original, {}), creator.repair_validation_errors(original, [])]
+        for cases in results:
+            self.assertIs(cases[0]['payload']['flags'][0], True)
+            self.assertIsNone(cases[0]['payload']['optional'])
+            self.assertEqual('stable-id', cases[0]['testcase_id'])
+            self.assertEqual('s1', cases[0]['scenario_id'])
 
     def test_generate_does_not_retry_bad_request(self):
         class BadRequestError(Exception):

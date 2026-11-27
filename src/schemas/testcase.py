@@ -9,6 +9,8 @@ TRACEABILITY_FIELDS = {'testcase_id', 'scenario_id', 'viewpoint_ids'}
 
 
 def executable_testcase(testcase: dict) -> dict:
+    if 'payload' in testcase:
+        return testcase['payload']
     executable = {
         key: value for key, value in testcase.items()
         if key not in TRACEABILITY_FIELDS

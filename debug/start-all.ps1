@@ -11,6 +11,12 @@ $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $WorkspaceRoot = Split-Path -Parent $ProjectRoot
 $RunDirectory = Join-Path $PSScriptRoot '.run'
 $StatePath = Join-Path $RunDirectory 'processes.json'
+. (Join-Path $PSScriptRoot 'managed-processes.ps1')
+$script:PreviousProcesses = @()
+if (Test-Path $StatePath) {
+    $decodedProcesses = Get-Content $StatePath -Raw | ConvertFrom-Json
+    $script:PreviousProcesses = @($decodedProcesses)
+}
 
 if (-not $TestEnvironmentPath) {
     $TestEnvironmentPath = Join-Path $WorkspaceRoot 'ai26-pot-test-env'
@@ -79,6 +85,23 @@ function Wait-Health([string]$Url, [int]$TimeoutSeconds) {
     throw "Timed out waiting for $Url"
 }
 
+function Assert-CoTesterApi {
+    $requiredPaths = @(
+        '/verifications/{verification_id}/feedback-reports',
+        '/verifications/{verification_id}/feedback-reports/{report_id}',
+        '/verifications/{verification_id}/feedback-reports/{report_id}/download'
+    )
+    $specification = Invoke-RestMethod 'http://127.0.0.1:8000/openapi.json' -TimeoutSec 10
+    $paths = @($specification.paths.PSObject.Properties.Name)
+    $missing = @($requiredPaths | Where-Object { $_ -notin $paths })
+    if ($missing.Count) {
+        $listener = Get-ListeningProcess 8000
+        throw ("Port 8000 is serving an outdated API (PID $($listener.ProcessId)). " +
+            "The feedback report routes are missing. Restart that API process explicitly. " +
+            "stop-all.ps1 only stops managed processes; re-running start-all.ps1 does not restart existing servers.")
+    }
+}
+
 function Start-Server(
     [string]$Name,
     [string]$Python,
@@ -87,17 +110,41 @@ function Start-Server(
     [int]$Port
 ) {
     if (Test-TcpPort $Port) {
-        Write-Host "$Name is already running (port $Port)"
-        return [pscustomobject]@{ name = $Name; pid = $null; owned = $false; port = $Port }
+        $listener = Get-ListeningProcess $Port
+        if (-not $listener) {
+            throw "Cannot identify the process listening on port $Port."
+        }
+        $previous = $script:PreviousProcesses | Where-Object { $_.name -eq $Name } | Select-Object -First 1
+        $entry = Resolve-ManagedRecord $previous $listener $Python $Arguments
+        if (-not $entry) {
+            $entry = New-ProcessRecord $Name $listener $false $Port
+            Write-Warning "$Name is already running outside managed ownership (PID $($entry.pid), port $Port)."
+        }
+        else {
+            Write-Host "$Name is already running and remains managed (PID $($entry.pid), port $Port)."
+        }
+        Save-ProcessRecord $entry
+        return $entry
     }
     $stdout = Join-Path $RunDirectory "$Name.stdout.log"
     $stderr = Join-Path $RunDirectory "$Name.stderr.log"
     $process = Start-Process -FilePath $Python -ArgumentList $Arguments `
         -WorkingDirectory $WorkingDirectory -RedirectStandardOutput $stdout `
         -RedirectStandardError $stderr -PassThru -WindowStyle Hidden
+    $launcher = Get-CimInstance Win32_Process -Filter "ProcessId = $($process.Id)"
+    if (-not $launcher) {
+        throw "$Name exited before its process identity could be recorded. Check $stderr."
+    }
+    Save-ProcessRecord (New-ProcessRecord $Name $launcher $true $Port)
     Wait-TcpPort $Port 30
-    Write-Host "Started $Name (PID $($process.Id), port $Port)"
-    return [pscustomobject]@{ name = $Name; pid = $process.Id; owned = $true; port = $Port }
+    $listener = Get-ListeningProcess $Port
+    $entry = Resolve-ManagedRecord (New-ProcessRecord $Name $launcher $true $Port) $listener $Python $Arguments
+    if (-not $entry) {
+        throw "Port $Port is not owned by the $Name process just started. Check $stderr."
+    }
+    Save-ProcessRecord $entry
+    Write-Host "Started $Name (PID $($entry.pid), port $Port)"
+    return $entry
 }
 
 Assert-Path $TestEnvironmentPath 'Test environment'
@@ -105,6 +152,9 @@ Assert-Path $ProductPath 'Product application'
 Assert-Path (Join-Path $ProjectRoot 'pyproject.toml') 'co-tester pyproject.toml'
 Assert-Path (Join-Path $TestEnvironmentPath 'pyproject.toml') 'MCP pyproject.toml'
 New-Item -ItemType Directory -Force -Path $RunDirectory | Out-Null
+if (Test-TcpPort 8000) {
+    Assert-CoTesterApi
+}
 
 if (-not $SkipSync) {
     Invoke-Checked 'uv' @('sync') $TestEnvironmentPath
@@ -137,8 +187,8 @@ $api = Start-Server 'co-tester' $AppPython `
     @('-m', 'uvicorn', 'src.api.app:app', '--host', '127.0.0.1', '--port', '8000') `
     $ProjectRoot 8000
 Wait-Health 'http://127.0.0.1:8000/health' 30
+Assert-CoTesterApi
 
-@($mcp, $api) | ConvertTo-Json | Set-Content -Path $StatePath -Encoding UTF8
 Write-Host ''
 Write-Host 'All services are ready:'
 Write-Host '  UI:       http://127.0.0.1:8000/ui/'

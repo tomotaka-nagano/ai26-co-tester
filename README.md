@@ -14,6 +14,13 @@ Windowsでは、MCP、co-test-driver、ビルド済みUIをまとめて起動で
 停止は`.\debug\stop-all.ps1`を実行します。ログとPID情報は`debug/.run/`へ保存されます。
 依存同期やUIビルドを省略する場合は`-SkipSync`、`-SkipWebBuild`を指定できます。
 
+`start-all.ps1`は既存サーバーを再起動しません。管理下のサーバーを再利用しても所有情報を保持し、
+WindowsのPythonランチャーではなく実際の待受PIDと起動日時を記録します。
+8000番の既存APIにレポート機能がない場合は、起動成功とせずPIDを示してエラーにします。
+別ターミナルで起動したサーバーや、以前の起動記録で管理情報が失われたサーバーは、
+`stop-all.ps1`では停止せず、残っているPIDとポートを警告します。そのプロセスを確認して手動停止してください。
+古い記録で起動日時が不明な場合やPIDが再利用されている場合も、誤停止を防ぐため自動停止しません。
+
 Agentic 検証を利用する場合は、先に別ターミナルで ai-gen-test MCP を起動します。
 
 ```powershell
@@ -37,6 +44,9 @@ API 仕様は起動後に `http://localhost:8000/docs` で確認できます。
 検証ワークスペースは `http://localhost:8000/ui/` で利用できます。
 
 ## 検証の開始
+
+UIでは「要求仕様書」欄にサーバーから参照できるファイルのパスを入力します。
+「要求仕様書を追加」で複数件を指定でき、不要な欄は「削除」で取り除けます。要求仕様書は1件以上必要です。
 
 ```http
 POST /verifications
@@ -117,13 +127,19 @@ POST /verifications/{id}/scenarios/proposals/{proposal_id}/reject
 採用すると新しいrevisionが作成されます。古いrevisionを元にした依頼や提案の採用は`409 Conflict`になります。
 未処理の提案が残っている間は、シナリオ全体を承認してテストケース生成へ進むことはできません。
 各シナリオ、観点、テストケースには`scenario_id`、`viewpoint_ids`、`testcase_id`が付与されます。
-推敲や自動修復でも既存要素のIDを維持し、外部runnerやMCPへ送信する際は追跡用フィールドを除去します。
+推敲や自動修復でも既存要素のIDを維持します。新しいケースは共通メタデータと環境固有の`payload`を分離し、
+外部runnerやMCPへは`payload`だけを送信します。環境自身が同名のID項目を持つ場合も干渉しません。
 
 ## テストケースの事前検証
 
-生成したテストケースは、製品ソースのアップロードやテスト実行より前にMCPの`validate_test_case`へ送信します。
-任意項目の`null`は送信前に除外し、MCPの厳格なスキーマへ適合させます。検証NGの場合は項目別エラーと
-MCP ResourceのI/F資料を使ってAIが自動修復し、最大2回まで再検証します。
+生成したテストケースは、製品ソースのアップロードやテスト実行より前に環境契約のJSON Schemaで検証します。
+環境が検証ツールを提供する場合はリモート検証も行います。契約未設定の従来`ai-gen-test`環境では
+従来どおり`validate_test_case`を使用します。検証NGの場合は項目別エラーと固定済みの契約・I/F資料を使って
+AIが最大2回修復します。初回生成、追加生成、スキーマ修正、NG分析後の修正で同じ契約を使用します。
+
+新しい`payload`は真偽値配列・数値・文字列・`null`をそのまま保持し、環境仕様にない型変換や項目の除去をしません。
+AIからは厳密な構造化レスポンスの`payload_json`文字列として受け取り、JSON解析後に環境側Schemaを適用します。
+過去のフラット形式のケースだけは、互換動作として追跡フィールドと`null`を除去します。
 
 各試行は`testcase-validation-attempt-{n}.json`へ保存され、成果物APIの`testcase_validations`から参照できます。
 2回の修復後も不正な場合は実行せず`error`となり、状態APIの`error_details`にエラーコード、JSONパス、理由、
@@ -149,6 +165,16 @@ SQLiteの`testcase_revisions`、`execution_rounds`、`result_analyses`には、�
 
 `require_result_approval=true`の場合、実行後は`awaiting_result_approval`で停止します。
 
+結果画面の「検証結果の詳細」では、シナリオ → テストケース → ステップの順に展開できます。
+NGとタイムアウトは自動展開され、判定項目ごとの期待値・実際値・失敗理由を確認できます。
+「NGのみ」で失敗ケースに絞り込み、実行ラウンドを切り替えて修復前後の結果を比較できます。
+完了後も結果ツリーは表示され、`/ui/?verification=<verification-id>`で既存の検証を再表示できます。
+シナリオとの対応がない追加ケースは別グループに表示し、未実行・スキップ・結果不明はOKと区別します。
+
+成果物APIの`execution_logs`には全実行ラウンドのログが含まれます。以後のMCP実行ログはラウンドごとの
+テストケース入力も保存するため、後続の自動修復で手順が変わっても過去の実行手順を確認できます。
+従来のログは記録済みのステップ・判定結果を表示し、存在しない実際値を補完しません。
+
 ```http
 POST /verifications/{id}/result-approval
 Content-Type: application/json
@@ -162,7 +188,179 @@ Content-Type: application/json
 `action`には`restart_from_scenarios`、`complete_ng`、`complete_ok`を指定できます。
 実行判定と異なる完了判定には理由が必要です。`restart_from_scenarios`は過去成果物を保持したまま新しいcycleを開始します。
 
+## フィードバックレポート
+
+結果承認待ち・完了・エラー終了の検証では、画面下部の「フィードバックレポート」から
+要求と実行記録に基づくAI分析を生成し、MarkdownとJSONでダウンロードできます。
+製品への指摘、テスト環境・ケースへの指摘、要求の曖昧さ・判断保留事項を分け、
+各指摘に優先度、観測事実と引用、原因仮説、修正・調査の提案、再検証条件を記載します。
+製品や環境の自動修正は行いません。AIの提案は担当者が確認してください。
+
+```http
+POST /verifications/{id}/feedback-reports
+GET /verifications/{id}/feedback-reports
+GET /verifications/{id}/feedback-reports/{report_id}
+GET /verifications/{id}/feedback-reports/{report_id}/download?format=markdown
+GET /verifications/{id}/feedback-reports/{report_id}/download?format=json
+```
+
+生成要求は`202`で生成状態を返し、`generating` → `completed`または`failed`へ遷移します。
+証拠のコピー・文字抽出は受付時、AI分析は別のワーカーで実行します。
+生成中の重複要求と、未完成・失敗したレポートのダウンロードは`409`です。
+検証やレポートが存在しない場合、または生成済みファイルが欠落した場合は`404`です。
+履歴の`stale=true`は、証拠固定後に承認・再開などで検証が更新されたことを表します。
+承認前のレポートも出力でき、実行判定と承認判定は別々に記載します。
+承認済みのレポートでは、承認記録の整数ID・判断理由・判定・日時も保存済みデータのままJSONに保持します。
+
+出力は通常`data/verifications/{id}/feedback-reports/{report_id}/`に保存します。
+`feedback-report.md`と`feedback-report.json`は同じ構造化分析から作成され、
+JSONには固定した証拠の内容・SHA-256・参照位置・AIモデル・スキーマ版も含まれます。
+入力スナップショットとコピーしたファイルも同じフォルダーへ保存します。
+再生成時は新しいIDを付け、旧版を保持します。既存の結果サマリー`report.json`とは独立しています。
+
+要求は検証時のスナップショットを使い、元ファイルの現在の内容で補完しません。
+JSON Pointerと引用文字列を検証し、存在しない証拠を参照するAI出力は生成失敗として通知します。
+JSONの引用では空白・インデント・キー順だけの違いを許容しますが、値の変更やキーの追加・削除は拒否します。
+文字列の引用は空白・改行も含めて原文との一致を検証します。
+件数は実行記録を使用し、未記録の件数・実際値・要求網羅率を推定しません。
+欠落・破損・ハッシュ不一致の資料は分析根拠から除外し、制約として明示します。
+PDFは`pdfminer.six`でページごとに文字抽出し、Unicode対応表のないAdobe-Japan1などのCIDフォントにも対応します。
+空白ページを含めてページ番号を維持し、ページ内の入れ子のテキストも収集します。
+再生成時には保存済みの元PDFから再抽出し、過去のレポートのスナップショットは書き換えません。
+画像PDFのOCR、ソース解析による修正関数の特定、
+実行時に記録されていないコミットID・ビルド版の復元には対応していません。
+
+AI接続には既存の`exmgai`設定と`gpt-6-luna`を使用し、固定した要求・ログなどを送信します。
+元ファイルのローカルパスが出力に含まれるため、外部共有前に内容を確認してください。
+AI障害・出力不正・保存失敗はレポートの`error`に記録され、検証自体の状態や結果は変えません。
+AI送信時はJSONを抜粋・分割し、各リクエストの入力を既定16,000トークン以内に収めます。
+計数には既存AIライブラリと同じ`o200k_base`を使用し、応答Schemaとメッセージの余白も含めます。
+これは入力の見積もり上限であり、Azure側のTPM割当や出力分を保証するものではありません。
+正常な事前検証・生成途中・追加判断に含まれるケース本文は、実行入力が保存済みなら重複送信せず、
+元の証拠はすべて保持します。実行入力がない場合や事前検証NGの受信値・ケース本文は保持します。
+AI入力の値には、原文からアプリが作成した引用候補IDを`{citation_id, value}`として付けます。
+参照位置はアプリ側で管理し、本文を別の候補一覧へ重複送信しません。
+配列内の短い構造化レコードはまとめて候補にし、元のJSON構造を維持した引用へ復元します。
+項目を省略したレコードは全体を引用せず、元データと一致する各フィールドを候補にします。
+省略の結果空になったオブジェクトには候補IDを付けず、実際に空だった元データと区別します。
+AIはこの分割の候補IDだけを選び、証拠ID・JSON Pointer・引用文字列を自由生成しません。
+アプリが候補IDを元証拠の参照位置と原文へ復元し、従来の厳密な引用検証を行います。
+AI接続前にも、選択された候補だけでなく全候補を元の証拠と照合します。
+不正な候補があればAIを呼ばずに失敗として通知します。
+未提示・不明の候補IDや、要求資料でない候補の要求欄への指定は拒否します。
+長い文字列の候補は最大500文字に区切ります。空文字列・空白だけの値には候補IDを付けません。
+候補IDの付与分だけ入力が増えるため、同じ検証でも従来より分割数・AI呼び出し回数が増える場合があります。
+出力JSONは従来どおり`evidence_id`・`pointer`・`quote`を持ち、内部の候補IDは含めません。
+新方式の`prompt_version`は`3`です。過去のレポート・スナップショットはそのまま保持します。
+各分割の分析を検証してから統合し、完全に同一の指摘だけを重複除去します。
+分割間の因果関係は確認待ちとして明示し、どれかの分割が失敗した場合は完成扱いにしません。
+抜粋には要求資料として参照できるかを`requirement_eligible`で明示し、応答スキーマにも制約を指定します。
+シナリオ・ケース・実行ログなどを要求の根拠として扱うことはできません。
+引用検証に失敗した場合は、該当の分割だけにエラーを伝えて1回再分析し、それでも不正なら失敗として通知します。
+不正な引用を自動削除・要求への昇格はしません。再分析用に入力枠1,024トークンを確保し、再送時も上限を検証します。
+
+429の場合は`Retry-After`（秒数またはHTTP日時）・`retry-after-ms`を尊重して待機し、
+外側で最大3回、各AI呼び出しの待機合計が300秒以内の範囲で再試行します。
+待機時間が指定されない場合は60秒からの指数バックオフを使用します。
+レポートのAI呼び出しはAPIプロセス内で直列化し、検証処理自体のAI呼び出しは変更しません。
+UIには「分割n/Nを分析中」「利用上限のため待機中」を表示します。
+上限が継続する場合は、時間を空けるか、入力上限・AzureのTPM割当を見直してください。
+サーバー再起動で中断した生成は失敗として履歴に残り、UIから再生成できます。
+既存の検証ジョブと同様、ジョブを所有するAPIプロセスは単一で運用してください。
+
 ## テスト環境
+
+### 契約駆動のMCP環境
+
+MCP標準はテスト投入・状態取得などの業務ツール名を定めていないため、環境が以下の契約をResourceとして公開し、
+co-testerがそのURIを設定で指定する方式です。既存のシナリオレビュー、結果承認、修正履歴は共通で利用できます。
+
+```toml
+[[environments]]
+id = 'network-check'
+name = 'Network checks'
+backend = 'mcp-contract'
+url = 'http://127.0.0.1:8002/mcp'
+interface_resource_uri = 'network://docs/checks'
+contract_resource_uri = 'network://contracts/checks-v1'
+max_rounds = 3
+timeout_seconds = 300.0
+```
+
+`interface_resource_uri`は生成時に使う説明資料、`contract_resource_uri`は次のJSONを返すResourceです。
+この例はポットの`setup`や`steps`を持たない、ネットワーク検査専用のケースです。
+
+```json
+{
+	"profile_version": "1",
+	"environment_version": "network-v1",
+	"case_schema": {
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"type": "object",
+		"required": ["request", "expected"],
+		"additionalProperties": false,
+		"properties": {
+			"request": {"type": "string"},
+			"expected": {"type": "array", "items": {"type": "boolean"}}
+		}
+	},
+	"batch_field": "checks",
+	"execution": {
+		"mode": "sync",
+		"submit_tool": "probe_network",
+		"payload_argument": "specs",
+		"source_upload": "none",
+		"cases_pointer": "/checks",
+		"case_key_pointer": "/endpoint",
+		"payload_key_pointer": "/request",
+		"case_status_pointer": "/outcome",
+		"canonical_steps_pointer": null,
+		"status_map": {"ok": "passed", "bad": "failed"}
+	}
+}
+```
+
+この契約では`probe_network({"specs":{"checks":[{"request":"/health","expected":[true,false]}]}})`を呼び、
+`{"checks":[{"endpoint":"/health","outcome":"ok"}]}`を結果として受け取ります。
+`batch_field`が文字列ならそのキーでケース配列を包み、`null`なら配列を直接渡します。
+必要に応じて`batch_schema`でバッチ全体も検証できます。1ケースはJSONオブジェクトに限定しています。
+JSON Schemaは`$defs`と`#...`のローカル参照に対応し、外部参照は固定性を保つため拒否します。
+
+- `validate_tool`と任意の`validation_argument`を指定すると、実行前に`{"valid":true,"errors":[]}`形式の検証を行います。
+- `arguments`は投入時の追加固定引数です。`payload_argument`と衝突する設定は拒否します。
+	契約はAIにも渡されるため、認証情報や秘密のトークンは含めないでください。
+- `mode="job"`の場合は`status_tool`、`result_tool`、`cancel_tool`が必須です。
+	`id_pointer`、`id_argument`、`status_pointer`、`terminal_statuses`、`canceled_statuses`で非同期プロトコルを指定します。
+	既定は`/test_id`、`test_id`、`/status`、`completed/failed/cancelled/expired`、`cancelled`です。
+- `source_upload="none"`ではC++ソースもソースアップロードAPIも不要です。
+	`product`は共通の成果物参照として残りますが、このプロファイルでは送信しません。
+	ポット互換のソース配布を使う場合だけ`source_upload="pot-source"`を指定します。
+- 実行時はMCPの`tools/list`と各ツールの入力Schemaを確認し、契約と不一致なら投入を停止します。
+	サーバー固有の複雑な配布・引数変換プロトコルには専用アダプターが必要です。
+
+`cases_pointer`以下のケース結果を共通形式へ正規化し、元の応答は`raw_response`に保持します。
+共通IDによる対応付けを優先し、IDがない場合は`case_key_pointer`と`payload_key_pointer`の一意な値を照合します。
+順序が保証された環境だけ`ordered_results=true`を指定できます。欠落・不明な対応・未定義のステータスは
+実行不能として集計し、空の結果をPassにしません。
+ステップのない環境はケース単位で結果ツリーに表示します。共通形式のステップ結果を提供する場合だけ
+`canonical_steps_pointer`（例:`/steps`）を指定します。共通ステップは`index`、`description`、`status`、
+`assertions`（`field`、`op`、`expected`、`actual`、`passed`等）を使用します。
+
+契約は`inputs/environment-contract.json`へ固定し、Resource URI・環境版・SHA-256を`source-manifest.json`に記録します。
+後続の追加生成・修正・再実行はライブの契約を読み直さず、固定契約の改変・欠落はエラーにします。
+新しい環境版への移行は新しい検証ジョブまたは新しいcycleで行ってください。
+
+### 既存環境の互換性
+
+現在の`ai-gen-test`と`command`設定は変更せず使えます。機械可読契約がない場合は
+`inputs/legacy-environment.json`とマニフェストに互換モードを記録し、ローカルSchema検証済みとは扱いません。
+`ai-gen-test`は従来のMCP検証、`command`は従来のrunnerに委ねます。
+`contract_resource_uri`を追加すると、どちらも環境Schemaによるローカル検証に移行できます。
+既存ポット用Pydanticモデルは過去の形式用に残していますが、以後のAI生成・追加・修正には使用しません。
+
+ポットを`mcp-contract`へ移す場合は、MCP側で実際のケースSchemaを契約Resourceとして公開し、
+`batch_field="scenarios"`、`source_upload="pot-source"`、`mode="job"`、既存の投入・状態・結果・キャンセル用の
+ツール名と引数を契約に指定します。説明資料だけからSchemaを推測・固定しないでください。
 
 `backend = 'ai-gen-test'` の環境では、次の設定を利用できます。
 
@@ -204,6 +402,7 @@ runner は `{result_path}` に次の形式の JSON を書き込み、終了コ�
 | `CO_TEST_DRIVER_DATA_DIR` | `data` | SQLite DB とジョブ成果物の保存先 |
 | `CO_TEST_DRIVER_ARTIFACT_ROOT` | プロジェクトルート | `version` 参照の基準ディレクトリ |
 | `CO_TEST_DRIVER_ENVIRONMENTS` | `test-environments.toml` | テスト環境設定ファイル |
+| `CO_TEST_REPORT_MAX_INPUT_TOKENS` | `16000` | レポート分析の1リクエストあたり入力トークン見積もり上限 |
 
 完了またはエラー時の Webhook は最大 3 回送信されます。結果や成果物はそれぞれ
 `GET /verifications/{id}/result`、`GET /verifications/{id}/artifacts` から再取得できます。
@@ -223,3 +422,5 @@ Set-Location web
 npm run build
 npm run test:e2e
 ```
+
+UIテストの接続先を変える場合は、`CO_TEST_UI_URL`にUIのURL（末尾`/ui/`）を指定します。

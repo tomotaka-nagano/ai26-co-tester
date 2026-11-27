@@ -1,7 +1,9 @@
 import os
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, status
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from src.api.execution import (
@@ -14,7 +16,9 @@ from src.api.ai_gen_test import (
     AgenticTestRunner,
     read_mcp_resource,
     validate_mcp_test_case,
+    validate_mcp_contract_case,
 )
+from src.schemas.environment import EnvironmentContract
 from src.api.models import (
     ArtifactBundle,
     Health,
@@ -30,6 +34,7 @@ from src.api.models import (
     VerificationState,
 )
 from src.api.repository import VerificationRepository
+from src.api.feedback_models import FeedbackReportState
 from src.api.service import (
     ConflictError,
     InvalidRequestError,
@@ -56,7 +61,7 @@ def create_service() -> VerificationService:
     validation_provider = _validation_provider(environments)
     return VerificationService(
         repository,
-        GenerationPipeline(resolver, interface_provider, validation_provider),
+        GenerationPipeline(resolver, interface_provider, validation_provider, _contract_provider(environments)),
         CommandTestRunner(resolver),
         environments,
         data_root / 'verifications',
@@ -78,9 +83,11 @@ def _interface_provider(environments: EnvironmentRegistry):
 
 def _validation_provider(environments: EnvironmentRegistry):
     def validate(
-        environment_id: str, test_case: dict
+        environment_id: str, test_case, contract: EnvironmentContract | None = None,
     ) -> dict | None:
         config = environments.get(environment_id)
+        if contract is not None and contract.execution is not None and config.backend != 'command':
+            return validate_mcp_contract_case(config.url, test_case, contract, config.timeout_seconds)
         if config.backend != 'ai-gen-test' or config.url is None:
             return None
         return validate_mcp_test_case(config.url, test_case, config.timeout_seconds)
@@ -88,11 +95,27 @@ def _validation_provider(environments: EnvironmentRegistry):
     return validate
 
 
+def _contract_provider(environments: EnvironmentRegistry):
+    def read(environment_id: str) -> tuple[str, str] | None:
+        config = environments.get(environment_id)
+        if config.contract_resource_uri is None:
+            return None
+        uri = config.contract_resource_uri
+        content = read_mcp_resource(config.resource_url or config.url, uri, config.timeout_seconds)
+        contract = EnvironmentContract.model_validate_json(content)
+        if config.backend == 'mcp-contract' and contract.execution is None:
+            raise ValueError('mcp-contract環境の契約にはexecutionが必要です')
+        return uri, content
+
+    return read
+
+
 def create_app(service: VerificationService | None = None) -> FastAPI:
     api = FastAPI(title='Co-Test Driver API', version='0.1.0')
     api.state.verifications = service or create_service()
     api.router.add_event_handler('shutdown', api.state.verifications.close)
     _register_routes(api)
+    _register_feedback_routes(api)
     _mount_web_ui(api)
     return api
 
@@ -221,6 +244,30 @@ def _register_routes(api: FastAPI) -> None:
         verification_id: str, request: VerificationRerun
     ) -> VerificationAccepted:
         return _call(_service(api).rerun, verification_id, request)
+
+
+def _register_feedback_routes(api: FastAPI) -> None:
+    base = '/verifications/{verification_id}/feedback-reports'
+
+    @api.post(base, response_model=FeedbackReportState, status_code=202)
+    def create_feedback_report(verification_id: str) -> FeedbackReportState:
+        return _call(_service(api).feedback_reports.create, verification_id)
+
+    @api.get(base, response_model=list[FeedbackReportState])
+    def list_feedback_reports(verification_id: str) -> list[FeedbackReportState]:
+        return _call(_service(api).feedback_reports.list, verification_id)
+
+    @api.get(base + '/{report_id}', response_model=FeedbackReportState)
+    def get_feedback_report(verification_id: str, report_id: str) -> FeedbackReportState:
+        return _call(_service(api).feedback_reports.get, verification_id, report_id)
+
+    @api.get(base + '/{report_id}/download')
+    def download_feedback_report(
+        verification_id: str, report_id: str, format: Literal['markdown', 'json'],
+    ) -> FileResponse:
+        path = _call(_service(api).feedback_reports.download, verification_id, report_id, format)
+        media_type = 'text/markdown' if format == 'markdown' else 'application/json'
+        return FileResponse(path, media_type=media_type, filename=path.name)
 
 
 def _call(function, *args):

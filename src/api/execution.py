@@ -27,6 +27,7 @@ from src.creators.scenario_creator import ScenarioCreator
 from src.creators.testcase_creator import TestcaseCreator
 from src.parsers.requirement_parser import parse_pdf
 from src.schemas.inputs import Requirement
+from src.schemas.environment import EnvironmentContract, load_contract
 from src.schemas.testcase import executable_testcase
 
 
@@ -74,8 +75,8 @@ AGENT_PROMPT = """\
 - 成功したという理由だけで終了せず、要求上の未検証観点を確認してください。
 - 既存テストと重複するテストは生成しないでください。
 - 追加テストはテスト環境ルールに厳密に準拠した JSON オブジェクトとして返してください。
-- assertionsのexpectedには具体的な値を指定し、他フィールド名や式を指定しないでください。
-- 数値比較演算子には数値のexpectedを指定してください。
+- 期待値は要求と環境仕様から具体的な値を設定し、未対応の式を使わないでください。
+- 各追加ケースのpayload_jsonに、環境仕様に準拠した1ケースのJSONオブジェクト文字列を格納してください。
 - 追加すべき観点がなければ continue_verification=false、testcases=[] としてください。
 
 # 要求
@@ -128,11 +129,13 @@ class GenerationPipeline:
         self,
         resolver: ArtifactResolver,
         interface_provider: Callable[[str], tuple[str, str]],
-        validation_provider: Callable[[str, dict[str, Any]], dict[str, Any] | None] | None = None,
+        validation_provider: Callable[..., dict[str, Any] | None] | None = None,
+        contract_provider: Callable[[str], tuple[str, str] | None] | None = None,
     ):
         self.resolver = resolver
         self.interface_provider = interface_provider
         self.validation_provider = validation_provider
+        self.contract_provider = contract_provider
 
     def generate(
         self,
@@ -190,13 +193,24 @@ class GenerationPipeline:
         }
 
     def validate_testcases(
-        self, request: Any, testcases: list[dict[str, Any]]
+        self, request: Any, testcases: list[dict[str, Any]], work_dir: Path | None = None,
     ) -> dict[str, Any]:
+        contract = self._environment_contract(request, work_dir) if work_dir is not None else None
+        if contract is not None:
+            result = contract.validate_cases(testcases)
+            result['validation_mode'] = 'environment-contract'
+            if not result['valid'] or self.validation_provider is None:
+                return result
+            response = self.validation_provider(request.test_environment_id, contract.batch(testcases), contract)
+            return {**(response or result), 'validation_mode': 'environment-contract'}
         if self.validation_provider is None:
-            return {'valid': True, 'errors': []}
+            return {'valid': True, 'errors': [], 'validation_mode': 'legacy-docs-only'}
         payload = {'scenarios': [executable_testcase(item) for item in testcases]}
         response = self.validation_provider(request.test_environment_id, payload)
-        return response or {'valid': True, 'errors': []}
+        return {
+            **(response or {'valid': True, 'errors': []}),
+            'validation_mode': 'legacy-remote' if response is not None else 'legacy-docs-only',
+        }
 
     def repair_testcase_schema(
         self,
@@ -227,7 +241,10 @@ class GenerationPipeline:
         rules: str,
         testcases: list[dict[str, Any]],
         results: list[dict[str, Any]],
+        work_dir: Path | None = None,
     ) -> AgentDecision:
+        if work_dir is not None:
+            rules = self._interface_document(request, work_dir)
         requirements = self._load_source_documents(request)
         prompt = AGENT_PROMPT.format(
             requirements=requirements,
@@ -237,21 +254,25 @@ class GenerationPipeline:
         )
         response = Client('gpt-6-luna').chat.create(prompt, response_format=AgentDecisionResponse)
         parsed = AgentDecisionResponse.model_validate(response.content)
-        decision = AgentDecision.model_validate(parsed.model_dump(mode='json', exclude_none=True))
+        decision = AgentDecision(
+            continue_verification=parsed.continue_verification,
+            reason=parsed.reason,
+            testcases=[item.to_testcase() for item in parsed.testcases],
+        )
         decision.testcases = self._remove_duplicates(testcases, decision.testcases)
         for testcase in decision.testcases:
-            testcase.setdefault('testcase_id', str(uuid4()))
+            testcase['testcase_id'] = str(uuid4())
             testcase.setdefault('scenario_id', None)
             testcase.setdefault('viewpoint_ids', [])
         if not decision.testcases:
             decision.continue_verification = False
         if decision.continue_verification:
-            decision.testcases = self._validate_additional_tests(request, rules, decision.testcases)
+            decision.testcases = self._validate_additional_tests(request, rules, decision.testcases, work_dir)
         return decision
 
-    def _validate_additional_tests(self, request, rules, testcases):
+    def _validate_additional_tests(self, request, rules, testcases, work_dir=None):
         for attempt in range(3):
-            result = self.validate_testcases(request, testcases)
+            result = self.validate_testcases(request, testcases, work_dir)
             if result.get('valid') is True:
                 return testcases
             errors = result.get('errors') or []
@@ -284,7 +305,8 @@ class GenerationPipeline:
         work_dir: Path,
     ) -> list[dict[str, Any]]:
         creator = TestcaseCreator(self._interface_document(request, work_dir))
-        return creator.repair(testcases, analysis.model_dump(mode='json'))
+        repaired = creator.repair(testcases, analysis.model_dump(mode='json'))
+        return self._validate_additional_tests(request, self._interface_document(request, work_dir), repaired, work_dir)
 
     def _load_source_documents(self, request: Any) -> str:
         if request.source_documents:
@@ -302,23 +324,48 @@ class GenerationPipeline:
 
     def _interface_document(self, request: Any, work_dir: Path) -> str:
         path = work_dir / 'inputs' / 'mcp-interface.md'
-        if path.exists():
-            return path.read_text(encoding='utf-8')
-        uri, content = self.interface_provider(request.test_environment_id)
+        if not path.exists():
+            uri, content = self.interface_provider(request.test_environment_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding='utf-8')
+            self._append_resource_manifest(work_dir, uri, path)
+        contract = self._environment_contract(request, work_dir)
+        content = path.read_text(encoding='utf-8')
+        return contract.prompt(content) if contract else content
+
+    def _environment_contract(self, request: Any, work_dir: Path) -> EnvironmentContract | None:
+        contract = load_contract(work_dir)
+        if contract is not None:
+            return contract
+        legacy_marker = work_dir / 'inputs' / 'legacy-environment.json'
+        if legacy_marker.exists():
+            return None
+        resource = self.contract_provider(request.test_environment_id) if self.contract_provider else None
+        if resource is None:
+            legacy_marker.parent.mkdir(parents=True, exist_ok=True)
+            legacy_marker.write_text('{"validation_mode":"legacy-docs-only"}', encoding='utf-8')
+            self._append_resource_manifest(work_dir, '', legacy_marker, 'environment_contract_legacy')
+            return None
+        uri, content = resource
+        contract = EnvironmentContract.model_validate_json(content)
+        path = work_dir / 'inputs' / 'environment-contract.json'
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding='utf-8')
-        self._append_resource_manifest(work_dir, uri, path)
-        return content
+        path.write_text(contract.model_dump_json(indent=2), encoding='utf-8')
+        self._append_resource_manifest(work_dir, uri, path, 'environment_contract', contract.environment_version)
+        return contract
 
     @staticmethod
-    def _append_resource_manifest(work_dir: Path, uri: str, path: Path) -> None:
+    def _append_resource_manifest(
+        work_dir: Path, uri: str, path: Path, role: str = 'test_case_rules', version: str | None = None,
+    ) -> None:
         manifest_path = work_dir / 'source-manifest.json'
-        entries = json.loads(manifest_path.read_text(encoding='utf-8'))
+        entries = json.loads(manifest_path.read_text(encoding='utf-8')) if manifest_path.exists() else []
         entries.append({
-            'role': 'test_case_rules',
+            'role': role,
             'source_uri': uri,
             'snapshot_path': str(path),
             'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+            **({'environment_version': version} if version is not None else {}),
         })
         manifest_path.write_text(
             json.dumps(entries, ensure_ascii=False, indent=2), encoding='utf-8'
@@ -452,6 +499,7 @@ class EnvironmentConfig:
     url: str | None = None
     resource_url: str | None = None
     interface_resource_uri: str = 'pot-sim://docs/test-case-rules'
+    contract_resource_uri: str | None = None
     base_revision: str = 'baseline'
     max_rounds: int = 3
     poll_interval_seconds: float = 0.5
@@ -463,9 +511,11 @@ class EnvironmentConfig:
             raise ValueError(f'command 環境には command が必要です: {self.id}')
         if self.backend == 'ai-gen-test' and not self.url:
             raise ValueError(f'ai-gen-test 環境には url が必要です: {self.id}')
+        if self.backend == 'mcp-contract' and not all([self.url, self.contract_resource_uri]):
+            raise ValueError(f'mcp-contract 環境には url と contract_resource_uri が必要です: {self.id}')
         if not self.resource_url and not self.url:
             raise ValueError(f'テスト環境には resource_url または url が必要です: {self.id}')
-        if self.backend not in {'command', 'ai-gen-test'}:
+        if self.backend not in {'command', 'ai-gen-test', 'mcp-contract'}:
             raise ValueError(f'未対応の環境 backend です: {self.backend}')
         if self.max_rounds < 1:
             raise ValueError('max_rounds は1以上である必要があります')

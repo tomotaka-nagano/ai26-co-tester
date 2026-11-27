@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import {
   Activity,
   Check,
@@ -14,6 +14,8 @@ import {
   X,
 } from '@lucide/vue'
 import { api, type ArtifactBundle, type ScenarioProposal, type ScenarioReview, type TestcaseValidationIssue, type VerificationState } from './api'
+import ResultTree from './components/ResultTree.vue'
+import FeedbackReports from './components/FeedbackReports.vue'
 
 const verificationId = ref('')
 const state = ref<VerificationState>()
@@ -24,10 +26,11 @@ const error = ref('')
 const message = ref('')
 const approvalReason = ref('')
 let pollTimer: number | undefined
+let nextRequirementId = 2
 
 const form = ref({
   workflowStepId: 'integration-test-01',
-  requirementPath: 'C:/dev/ai26/resource/input/pot-spec-v6.pdf',
+  requirements: [{ id: 1, path: 'C:/dev/ai26/resource/input/pot-spec-v6.pdf' }],
   productPath: 'C:/dev/ai26/ai26-pot-application',
   environmentId: 'ai-gen-test',
   maxRepairRounds: 2,
@@ -115,15 +118,21 @@ async function run(action: () => Promise<void>) {
   }
 }
 
+function addRequirement() {
+  form.value.requirements.push({ id: nextRequirementId++, path: '' })
+}
+
 async function createVerification() {
   await run(async () => {
+    const paths = form.value.requirements.map(({ path }) => path.trim())
+    if (paths.some((path) => !path)) throw new Error('要求仕様書のパスをすべて入力してください。')
     const response = await api.create({
       workflow_step_id: form.value.workflowStepId,
-      source_documents: [{
+      source_documents: paths.map((path, index) => ({
         type: 'requirement_spec',
-        title: '要求仕様書',
-        artifact: { path: form.value.requirementPath },
-      }],
+        title: paths.length === 1 ? '要求仕様書' : `要求仕様書 ${index + 1}`,
+        artifact: { path },
+      })),
       product: { path: form.value.productPath },
       test_environment_id: form.value.environmentId,
       idempotency_key: `${form.value.workflowStepId}-${Date.now()}`,
@@ -132,6 +141,7 @@ async function createVerification() {
       max_repair_rounds: form.value.maxRepairRounds,
     })
     verificationId.value = response.verification_id
+    window.history.replaceState(null, '', `?verification=${encodeURIComponent(verificationId.value)}`)
     await refresh()
     startPolling()
   })
@@ -192,6 +202,24 @@ async function approveResult(action: string) {
   })
 }
 
+function resetVerification() {
+  stopPolling()
+  state.value = undefined
+  artifacts.value = undefined
+  review.value = undefined
+  verificationId.value = ''
+  window.history.replaceState(null, '', window.location.pathname)
+}
+
+onMounted(() => {
+  const id = new URLSearchParams(window.location.search).get('verification')
+  if (!id) return
+  verificationId.value = id
+  run(async () => {
+    await refresh()
+    if (!terminal.value && state.value?.status !== 'error') startPolling()
+  })
+})
 onUnmounted(stopPolling)
 </script>
 
@@ -234,7 +262,21 @@ onUnmounted(stopPolling)
         </div>
         <form class="setup-form" @submit.prevent="createVerification">
           <label>工程ID<input v-model="form.workflowStepId" required /></label>
-          <label class="wide">要求仕様書<input v-model="form.requirementPath" required /></label>
+          <div class="wide requirement-fields">
+            <div v-for="(requirement, index) in form.requirements" :key="requirement.id" class="requirement-row">
+              <label>
+                {{ index === 0 ? '要求仕様書' : `要求仕様書 ${index + 1}` }}
+                <input v-model.trim="requirement.path" required />
+              </label>
+              <button
+                v-if="form.requirements.length > 1"
+                type="button"
+                :aria-label="`要求仕様書 ${index + 1} を削除`"
+                @click="form.requirements.splice(index, 1)"
+              >削除</button>
+            </div>
+            <button type="button" class="requirement-add" @click="addRequirement">要求仕様書を追加</button>
+          </div>
           <label class="wide">テスト対象ソフトウェア<input v-model="form.productPath" required /></label>
           <label>テスト環境<select v-model="form.environmentId"><option value="ai-gen-test">AI Gen Test MCP</option><option value="local">Local command runner</option></select></label>
           <label>自動修復上限<input v-model.number="form.maxRepairRounds" type="number" min="0" max="10" /></label>
@@ -276,12 +318,13 @@ onUnmounted(stopPolling)
           </div>
         </section>
 
-        <section v-else-if="state.status === 'awaiting_result_approval'" class="result-panel">
-          <div class="section-heading"><span class="eyebrow">HUMAN DECISION</span><h1>テスト結果を承認</h1><p>AIの分析と実行履歴を確認し、検証の完了方法を選択します。</p></div>
+        <section v-else-if="state.status === 'awaiting_result_approval' || terminal" class="result-panel">
+          <div class="section-heading"><span class="eyebrow">{{ terminal ? 'VERIFICATION RESULT' : 'HUMAN DECISION' }}</span><h1>{{ terminal ? phase.title : 'テスト結果を承認' }}</h1></div>
           <div v-if="artifacts?.result_analyses.length" class="analysis">
             <Activity :size="21" /><div><strong>{{ artifacts.result_analyses.at(-1)?.summary }}</strong><p>{{ artifacts.result_analyses.at(-1)?.recommendation }}</p></div><span>{{ Math.round((artifacts.result_analyses.at(-1)?.confidence ?? 0) * 100) }}%</span>
           </div>
           <div class="result-metrics"><div><span>テストケース</span><strong>{{ artifacts?.testcases.length ?? 0 }}</strong></div><div><span>実行ラウンド</span><strong>{{ artifacts?.execution_log_paths.length ?? 0 }}</strong></div><div><span>自動修復</span><strong>{{ state.repair_count }}</strong></div></div>
+          <ResultTree v-if="artifacts" :artifacts="artifacts" />
           <div class="audit-grid">
             <section class="audit-list">
               <h2>実行ラウンド</h2>
@@ -302,8 +345,11 @@ onUnmounted(stopPolling)
               </article>
             </section>
           </div>
-          <label class="reason">判断理由<textarea v-model="approvalReason" rows="3" placeholder="実行判定と異なる判断をする場合は必須です"></textarea></label>
-          <div class="decision-row"><button @click="approveResult('restart_from_scenarios')"><RefreshCw :size="18" />シナリオからやり直す</button><button class="danger" @click="approveResult('complete_ng')"><X :size="18" />NGで完了</button><button class="primary" @click="approveResult('complete_ok')"><Check :size="18" />OKで完了</button></div>
+          <template v-if="!terminal">
+            <label class="reason">判断理由<textarea v-model="approvalReason" rows="3" placeholder="実行判定と異なる判断をする場合は必須です"></textarea></label>
+            <div class="decision-row"><button @click="approveResult('restart_from_scenarios')"><RefreshCw :size="18" />シナリオからやり直す</button><button class="danger" @click="approveResult('complete_ng')"><X :size="18" />NGで完了</button><button class="primary" @click="approveResult('complete_ok')"><Check :size="18" />OKで完了</button></div>
+          </template>
+          <button v-else class="secondary" @click="resetVerification">新しい検証を開始</button>
         </section>
 
         <section v-else-if="state.status === 'error'" class="error-panel">
@@ -328,8 +374,9 @@ onUnmounted(stopPolling)
         <section v-else class="running-panel">
           <Activity :size="38" class="pulse" /><span class="eyebrow">PROCESSING</span><h1>{{ phase.title }}</h1><p>{{ state.remote_phase || phase.detail }}</p>
           <div class="large-progress" :class="{ 'is-active': progressActive }" role="progressbar" aria-label="検証進捗" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="progress"><i :style="{ width: `${progress}%` }"></i></div>
-          <button v-if="terminal" class="secondary" @click="state = undefined; verificationId = ''">新しい検証を開始</button>
+          <button v-if="terminal" class="secondary" @click="resetVerification">新しい検証を開始</button>
         </section>
+        <FeedbackReports :key="verificationId" :verification-id="verificationId" :status="state.status" :updated-at="state.updated_at" />
       </template>
     </main>
   </div>

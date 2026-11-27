@@ -37,7 +37,8 @@ class TestcaseContractTest(unittest.TestCase):
         repaired = json.loads(json.dumps(invalid))
         repaired['steps'][0]['assertions'][0]['expected'] = 80
         client_class.return_value.chat.create.return_value.content = {
-            'continue_verification': True, 'reason': 'coverage', 'testcases': [invalid],
+            'continue_verification': True, 'reason': 'coverage',
+            'testcases': [{'name': 'additional', 'payload_json': json.dumps(invalid)}],
         }
         creator_class.return_value.repair_validation_errors.return_value = [repaired]
         errors = [{'field': '$.scenarios[0].steps[0].assertions[0].expected',
@@ -85,17 +86,17 @@ class TestcaseContractTest(unittest.TestCase):
         client_class.return_value.chat.create.return_value.content = {
             'continue_verification': True,
             'reason': 'boundary coverage',
-            'testcases': [{'name': 'additional', 'steps': [{
-                'description': 'start',
-                'trigger': {'type': 'time', 'seconds': 0, 'condition': None},
-            }]}],
+            'testcases': [{'name': 'additional', 'payload_json': json.dumps({'steps': [{
+                'description': 'start', 'trigger': {'type': 'time', 'seconds': 0},
+            }]})}],
         }
         pipeline = GenerationPipeline(None, lambda _environment: ('rules', 'uri'))
         with patch.object(pipeline, '_load_source_documents', return_value='requirements'):
             decision = pipeline.decide_additional_tests(None, 'rules', [], [])
 
         self.assertTrue(decision.continue_verification)
-        self.assertEqual({'type': 'time', 'seconds': 0}, decision.testcases[0]['steps'][0]['trigger'])
+        trigger = executable_testcase(decision.testcases[0])['steps'][0]['trigger']
+        self.assertEqual({'type': 'time', 'seconds': 0}, trigger)
         self.assertIs(
             client_class.return_value.chat.create.call_args.kwargs['response_format'],
             AgentDecisionResponse,
@@ -312,6 +313,9 @@ class SourceBundleTest(unittest.TestCase):
         self.assertEqual('Fail', result['verdict'])
         self.assertEqual({'passed': 1, 'failed': 1, 'unable': 0}, result['counts'])
         self.assertEqual(2, len(json.loads(log_path.read_text(encoding='utf-8'))))
+        logs = json.loads(log_path.read_text(encoding='utf-8'))
+        self.assertEqual('initial', logs[0]['testcases'][0]['name'])
+        self.assertEqual('additional', logs[1]['testcases'][0]['name'])
         self.assertEqual(2, len(json.loads(decision_path.read_text(encoding='utf-8'))))
         submitted = client.submitted_testcases[0]['scenarios'][0]
         self.assertEqual({'name': 'initial'}, submitted)

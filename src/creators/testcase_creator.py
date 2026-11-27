@@ -7,7 +7,7 @@ from uuid import uuid4
 from exmgai import Client
 from openai import APIConnectionError, APITimeoutError
 from src.schemas.scenario import Scenario
-from src.schemas.testcase import Testcases
+from src.schemas.environment import GeneratedCases
 
 
 GENERATION_TIMEOUT_SECONDS = 120.0
@@ -47,9 +47,10 @@ CREATE_PROMPT = """\
 - 各 viewpoint に対して、1つ以上のテストケースを作成してください。
 - 各テストケースの viewpoint_ids には、対応するテストシナリオの観点IDを設定してください。
 - テストケースはインターフェース資料に記載された構造・フィールド・値の仕様に厳密に準拠してください。
-- 具体的な値 (温度、水量、時間、状態名など) を設定してください。
+- 環境の仕様に従った具体的な値と型を設定してください。
 - 境界値や異常系も viewpoints に含まれている場合は適切にテストケース化してください。
-- 出力は JSON 配列とし、各要素がインターフェース資料で定義された1テストケースに対応するようにしてください。
+- itemsの各要素はname、payload_json、追跡用IDを持ち、payload_jsonに環境固有の1ケースをJSON文字列で格納してください。
+- payload_jsonに追跡用メタデータを混入させず、配列要素の型やnullを仕様どおり保持してください。
 - JSON 以外のテキストは出力しないでください。
 
 # テストシナリオ
@@ -134,6 +135,10 @@ class TestcaseCreator:
         if not api_doc.strip():
             raise ValueError('MCPから取得したI/F資料が空です')
         self._api_doc = api_doc
+        self._api_doc += (
+            '\n\n出力契約: nameは表示名、payload_jsonは環境固有の1ケースのJSONオブジェクト文字列です。'
+            '追跡用IDはpayload_jsonの外に置き、修正時は既存IDを維持してください。'
+        )
 
     def generate(
         self,
@@ -162,10 +167,10 @@ class TestcaseCreator:
             response = self._generate_scenario(
                 client, prompt, canceled, deadline, i
             )
-            generated = Testcases.model_validate(response.content)
+            generated = GeneratedCases.model_validate(response.content)
             result = [
                 {
-                    **testcase.model_dump(mode='json', exclude_none=True),
+                    **testcase.to_testcase(),
                     'testcase_id': str(uuid4()),
                     'scenario_id': scenario.scenario_id,
                     'viewpoint_ids': testcase.viewpoint_ids or scenario.viewpoint_ids,
@@ -196,7 +201,7 @@ class TestcaseCreator:
         for attempt in range(GENERATION_RETRY_LIMIT + 1):
             TestcaseCreator._check_generation(canceled, deadline)
             try:
-                return client.chat.create(prompt, response_format=Testcases)
+                return client.chat.create(prompt, response_format=GeneratedCases)
             except Exception as error:
                 retryable = TestcaseCreator._is_retryable(error)
                 if not retryable or attempt == GENERATION_RETRY_LIMIT:
@@ -268,10 +273,9 @@ class TestcaseCreator:
             api_doc=self._api_doc,
         )
         response = Client('gpt-6-luna').chat.create(
-            prompt, response_format=Testcases
+            prompt, response_format=GeneratedCases
         )
-        repaired = Testcases.model_validate(response.content)
-        items = [item.model_dump(mode='json', exclude_none=True) for item in repaired.items]
+        items = GeneratedCases.model_validate(response.content).to_testcases()
         return self._preserve_traceability(testcases, items)
 
     def repair_validation_errors(
@@ -283,10 +287,9 @@ class TestcaseCreator:
             api_doc=self._api_doc,
         )
         response = Client('gpt-6-luna').chat.create(
-            prompt, response_format=Testcases
+            prompt, response_format=GeneratedCases
         )
-        repaired = Testcases.model_validate(response.content)
-        items = [item.model_dump(mode='json', exclude_none=True) for item in repaired.items]
+        items = GeneratedCases.model_validate(response.content).to_testcases()
         return self._preserve_traceability(testcases, items)
 
     @staticmethod
@@ -294,8 +297,9 @@ class TestcaseCreator:
         current: list[dict], repaired: list[dict]
     ) -> list[dict]:
         by_name = {item.get('name'): item for item in current}
+        by_id = {item.get('testcase_id'): item for item in current if item.get('testcase_id')}
         for index, testcase in enumerate(repaired):
-            previous = by_name.get(testcase.get('name'))
+            previous = by_id.get(testcase.get('testcase_id')) or by_name.get(testcase.get('name'))
             if previous is None and index < len(current):
                 previous = current[index]
             if previous is None:

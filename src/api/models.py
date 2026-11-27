@@ -6,7 +6,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, HttpUrl, model_validator
 
-from src.schemas.testcase import Testcase
+from src.schemas.environment import GeneratedCase
 
 
 class VerificationStatus(StrEnum):
@@ -188,7 +188,7 @@ class AgentDecision(BaseModel):
 class AgentDecisionResponse(BaseModel):
     continue_verification: bool
     reason: str
-    testcases: list[Testcase] = Field(default_factory=list)
+    testcases: list[GeneratedCase] = Field(default_factory=list)
 
 
 class ResultAnalysis(BaseModel):
@@ -264,6 +264,7 @@ class ArtifactBundle(BaseModel):
     execution_log_path: str | None = None
     execution_log: str | None = None
     execution_log_paths: list[str] = Field(default_factory=list)
+    execution_logs: list[dict[str, Any]] = Field(default_factory=list)
     result_analysis_log_path: str | None = None
     result_analyses: list[ResultAnalysis] = Field(default_factory=list)
     testcase_revisions: list[TestcaseRevision] = Field(default_factory=list)

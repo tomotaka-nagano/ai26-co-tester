@@ -68,7 +68,7 @@ class FakePipeline:
         testcases.write_text('[{"name": "case-1"}]', encoding='utf-8')
         return {'testcases_path': str(testcases)}
 
-    def validate_testcases(self, _request, _testcases) -> dict:
+    def validate_testcases(self, _request, _testcases, _work_dir=None) -> dict:
         return {'valid': True, 'errors': []}
 
     def repair_testcase_schema(
@@ -116,7 +116,7 @@ class SchemaRepairPipeline(FakePipeline):
         self.validation_count = 0
         self.schema_repair_count = 0
 
-    def validate_testcases(self, _request, _testcases) -> dict:
+    def validate_testcases(self, _request, _testcases, _work_dir=None) -> dict:
         self.validation_count += 1
         if self.validation_count > self.invalid_attempts:
             return {'valid': True, 'errors': []}
@@ -249,6 +249,10 @@ class ApiTest(unittest.TestCase):
             f'/verifications/{verification_id}/artifacts'
         ).json()
         self.assertEqual('case-1', artifacts['testcases'][0]['name'])
+        self.assertEqual([{
+            'round_number': 1,
+            'entries': [{'name': 'case-1', 'status': 'pass'}],
+        }], artifacts['execution_logs'])
 
     def test_state_normalizes_legacy_null_error_code(self):
         self.payload['require_approval'] = True
@@ -324,6 +328,7 @@ class ApiTest(unittest.TestCase):
         self.assertEqual('api contract', first)
         self.assertEqual(first, second)
         self.assertEqual(['local'], calls)
+        manifest = [entry for entry in manifest if entry['role'] == 'test_case_rules']
         self.assertEqual(
             'pot-sim://docs/test-case-rules', manifest[-1]['source_uri']
         )
@@ -517,6 +522,8 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(2, runner.run_count)
         artifacts = client.get(f'/verifications/{verification_id}/artifacts').json()
         self.assertEqual(2, len(artifacts['execution_log_paths']))
+        self.assertEqual([1, 2], [log['round_number'] for log in artifacts['execution_logs']])
+        self.assertEqual(['fail', 'pass'], [log['entries'][0]['status'] for log in artifacts['execution_logs']])
         self.assertEqual(1, len(artifacts['result_analyses']))
         self.assertTrue(artifacts['testcases'][0]['repaired'])
         revisions = artifacts['testcase_revisions']

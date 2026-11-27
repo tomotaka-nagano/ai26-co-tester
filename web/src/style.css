@@ -35,6 +35,11 @@ label { display:flex; flex-direction:column; gap:7px; color:#465049; font-size:1
 input,select,textarea { width:100%; border:1px solid #cbd4cd; border-radius:4px; background:white; padding:10px 11px; color:var(--ink); outline:none; }
 input:focus,select:focus,textarea:focus { border-color:var(--green); box-shadow:0 0 0 2px #dcece5; }
 .wide { grid-column:1/-1; }
+.requirement-fields { display:grid; gap:10px; min-width:0; }
+.requirement-row { display:flex; align-items:flex-end; gap:8px; }
+.requirement-row label { flex:1; min-width:0; }
+.requirement-row button { flex-shrink:0; }
+.requirement-add { justify-self:start; }
 button { border:1px solid #bfc9c1; border-radius:4px; background:white; padding:9px 13px; display:inline-flex; align-items:center; justify-content:center; gap:7px; color:var(--ink); font-weight:700; }
 .primary { border-color:var(--green); background:var(--green); color:white; }
 .danger { border-color:#d6a39f; color:var(--red); }

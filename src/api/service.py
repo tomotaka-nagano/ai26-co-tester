@@ -34,22 +34,12 @@ from src.api.models import (
     VerificationErrorDetail,
 )
 from src.api.repository import TERMINAL_STATUSES, VerificationRepository
+from src.api import errors
+from src.api.errors import ConflictError, InvalidRequestError, NotFoundError
+from src.api.feedback_reports import FeedbackReportService
 
 
-class ServiceError(Exception):
-    pass
-
-
-class NotFoundError(ServiceError):
-    pass
-
-
-class ConflictError(ServiceError):
-    pass
-
-
-class InvalidRequestError(ServiceError):
-    pass
+ServiceError = errors.ServiceError
 
 
 class VerificationService:
@@ -74,8 +64,10 @@ class VerificationService:
             max_workers=4, thread_name_prefix='verification'
         )
         self.repository.recover_incomplete()
+        self.feedback_reports = FeedbackReportService(repository, work_root)
 
     def close(self) -> None:
+        self.feedback_reports.close()
         self.executor.shutdown(wait=True)
 
     def create(self, request: VerificationCreate) -> VerificationAccepted:
@@ -165,6 +157,13 @@ class VerificationService:
             if execution_path
             else None,
             execution_log_paths=paths.get('execution_log_paths', []),
+            execution_logs=[
+                {'round_number': index, 'entries': self._read_optional_json(path)}
+                for index, path in enumerate(
+                    paths.get('execution_log_paths') or ([str(execution_path)] if execution_path else []),
+                    start=1,
+                )
+            ],
             result_analysis_log_path=str(analysis_path) if analysis_path else None,
             result_analyses=self._read_optional_json(
                 str(analysis_path) if analysis_path else None
@@ -559,7 +558,7 @@ class VerificationService:
                 status=VerificationStatus.VALIDATING_TESTCASES,
                 artifacts_json=artifacts,
             )
-            result = self.pipeline.validate_testcases(request, testcases)
+            result = self.pipeline.validate_testcases(request, testcases, testcase_path.parent)
             validation_path = testcase_path.parent / f'testcase-validation-attempt-{attempt}.json'
             validation_path.write_text(
                 json.dumps(
@@ -635,7 +634,7 @@ class VerificationService:
             row = self._get_row(verification_id)
             request = VerificationCreate.model_validate_json(row['request_json'])
             config = self.environments.get(request.test_environment_id)
-            if config.backend == 'ai-gen-test':
+            if config.backend in {'ai-gen-test', 'mcp-contract'}:
                 self._execute_agentic(verification_id, request, config, row)
                 return
             self.repository.update(
@@ -711,7 +710,8 @@ class VerificationService:
             verification_id, status=VerificationStatus.ANALYZING_RESULTS
         )
         decision = self.pipeline.decide_additional_tests(
-            request, rules, testcases, results
+            request, rules, testcases, results,
+            Path(json.loads(self._get_row(verification_id)['artifacts_json'])['testcases_path']).parent,
         )
         self._check_canceled(verification_id)
         self.repository.update(

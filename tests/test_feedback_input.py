@@ -1,4 +1,5 @@
 import json
+import os
 import threading
 import time
 import unittest
@@ -12,7 +13,8 @@ from openai import RateLimitError
 
 from src.api.feedback_input import build_analysis_plan, request_tokens
 from src.api.feedback_models import (
-    Evidence, EvidenceReference, FeedbackAnalysis, FeedbackFinding, ReportSnapshot, SelectedAnalysis,
+    ApplicationBehavior, Evidence, EvidenceReference, FeedbackAnalysis, FeedbackFinding, ReportSnapshot,
+    SelectedAnalysis,
 )
 from src.api.feedback_reports import (
     _PROMPT, _analyze_batch, _merge_analyses, _reference_retry_prompt, _resolve_analysis, _retry_delay,
@@ -47,12 +49,20 @@ def selected_analysis(analysis, fact_id, requirement_id=None):
         for fact in finding['facts']:
             fact['evidence'] = [{'citation_id': fact_id}]
         finding['requirements'] = [{'citation_id': requirement_id}] if requirement_id else []
+        finding['application_behavior'] = {
+            'verdict': 'inconclusive', 'rationale': '境界の実測値なし', 'environment_check': '未確認',
+            'observed_inputs': [], 'observed_outputs': [], 'test_side_facts': [],
+        }
     return SelectedAnalysis.model_validate(data)
 
 
 def citation_id(citations, evidence_id, pointer):
     return next(identifier for identifier, ref in citations.items()
                 if ref.evidence_id == evidence_id and ref.pointer == pointer)
+
+
+def report_client():
+    return patch('src.api.feedback_reports.Client', return_value=Mock(context_window=24000, max_output_tokens=8000))
 
 
 def unannotate(value):
@@ -68,6 +78,34 @@ def unannotate(value):
 
 
 class FeedbackInputTest(unittest.TestCase):
+    def test_analysis_budget_defaults_to_deployment_and_can_be_lowered(self):
+        source = snapshot([evidence('E0001', 'validation', {'message': '温度の確認' * 4000})])
+        for override, limit in [(None, 40000), ('8000', 8000), ('50000', 40000)]:
+            with self.subTest(override=override), patch.dict(os.environ):
+                os.environ.pop('CO_TEST_REPORT_MAX_INPUT_TOKENS', None)
+                if override is not None:
+                    os.environ['CO_TEST_REPORT_MAX_INPUT_TOKENS'] = override
+                with report_client() as client:
+                    client.return_value.context_window = 48000
+                    call = client.return_value.chat.create
+                    call.return_value = SimpleNamespace(content=SelectedAnalysis(summary='ok', findings=[], unverified=[]))
+                    with patch('src.api.feedback_reports.build_analysis_plan', wraps=build_analysis_plan) as build:
+                        analyze_snapshot(source)
+                    self.assertEqual(limit - 1024, build.call_args.args[2])
+                    self.assertTrue(all(request_tokens(item.args[0]) <= limit - 1024 for item in call.call_args_list))
+                    if override is None:
+                        self.assertEqual(1, call.call_count)
+                        self.assertGreater(request_tokens(call.call_args.args[0]), 16000)
+                    elif override == '8000':
+                        self.assertGreater(call.call_count, 1)
+
+    def test_invalid_deployment_budget_fails_before_sending_requests(self):
+        with report_client() as client:
+            client.return_value.max_output_tokens = client.return_value.context_window
+            with self.assertRaisesRegex(ValueError, 'context_window.*max_output_tokens'):
+                analyze_snapshot(snapshot([]))
+            client.return_value.chat.create.assert_not_called()
+
     def test_small_input_uses_one_bounded_request_without_mutating_evidence(self):
         source = snapshot([evidence('E0001', 'requirement_spec', {'text': 'The temperature shall be 98.'})])
         before = source.model_dump_json()
@@ -119,33 +157,78 @@ class FeedbackInputTest(unittest.TestCase):
                 ))
                 self.assertIn(f'/{round_index}/result/scenarios/{case_index}/status', pointers)
 
-    def test_duplicate_case_bodies_are_removed_only_when_execution_inputs_exist(self):
-        for executed in [False, True]:
-            with self.subTest(executed=executed):
-                entries = [
-                    evidence('E0001', 'validation', {'valid': True, 'testcases': [1], 'normalized_test_case': [1]}),
-                    evidence('E0002', 'generation_progress', {'completed': 1, 'groups': [[1]]}),
-                    evidence('E0003', 'decisions', [{'reason': 'more tests', 'testcases': [1]}]),
-                ]
-                if executed:
-                    entries.append(evidence('E0004', 'execution', [{'testcases': [{'name': 'case'}], 'result': {}}]))
-                plan = build_analysis_plan(snapshot(entries), _PROMPT, 16000)
-                payload = json.loads(plan.prompts[0].split('# 固定記録の抜粋\n', 1)[1])
-                values = {item['evidence_id']: unannotate(item['value']) for item in payload['records']}
-                self.assertEqual(not executed, 'testcases' in values['E0001'])
-                self.assertEqual(not executed, 'groups' in values['E0002'])
-                self.assertEqual(not executed, 'testcases' in values['E0003'][0])
+    def test_many_ok_cases_do_not_expand_analysis_and_ng_recovery_is_retained(self):
+        healthy = [{'testcase_id': f'ok-{i}', 'scenario_id': 'unrelated', 'name': f'ok-only-{i}',
+                    'steps': ['OK-only detail' * 100]} for i in range(60)]
+        failed = {'testcase_id': 'bad', 'name': 'bad case', 'scenario_id': 'related'}
+        timed_out = {'testcase_id': 'timeout', 'name': 'timeout case'}
+        entries = [
+            evidence('E1', 'execution', [{'round': 1, 'testcases': [*healthy, failed, timed_out],
+                                         'result': {'scenarios': [
+                                             *[{'name': item['name'], 'status': 'passed'} for item in healthy],
+                                             {'name': 'bad case', 'status': 'failed'},
+                                             {'name': 'timeout case', 'status': 'timeout'},
+                                         ]}}]),
+            evidence('E2', 'execution', [{'round': 2, 'testcases': [failed, healthy[0]], 'result': {'scenarios': [
+                {'name': 'bad case', 'status': 'passed', 'actual': 'recovered'},
+                {'name': healthy[0]['name'], 'status': 'passed'},
+            ]}}]),
+            evidence('E3', 'testcases', [*healthy, {**failed, 'description': 'related archived definition'}]),
+            evidence('E4', 'scenarios', {'items': [
+                {'scenario_id': 'unrelated', 'summary': 'unrelated scenario'},
+                {'scenario_id': 'related', 'summary': 'related scenario'},
+            ]}),
+            evidence('E5', 'requirements', {'text': 'source requirement'}),
+        ]
+        source = snapshot(entries)
+        original = source.model_dump_json()
+        plan = build_analysis_plan(source, _PROMPT, 8000)
+        self.assertEqual(1, len(plan.prompts))
+        prompt = plan.prompts[0]
+        self.assertNotIn('ok-only-', prompt)
+        self.assertNotIn('OK-only detail', prompt)
+        self.assertNotIn('unrelated scenario', prompt)
+        for expected in ('bad case', 'timeout case', 'related archived definition', 'related scenario',
+                         'recovered', 'source requirement'):
+            self.assertIn(expected, prompt)
+        citation_id(plan.citations[0], 'E1', f'/0/testcases/{len(healthy)}/name')
+        self.assertEqual(original, source.model_dump_json())
+        _validate_catalogs(source, plan.citations)
 
     def test_invalid_validation_keeps_case_input_and_received_values(self):
         entries = [
-            evidence('E0001', 'validation', {'valid': False, 'testcases': ['bad'], 'errors': [{'received': 'bad'}]}),
+            evidence('E0001', 'validation', {'valid': False, 'testcases': ['unrelated body', 'invalid body'],
+                                            'errors': [{'field': '$/cases/1/value', 'received': 'bad'}]}),
             evidence('E0002', 'execution', [{'testcases': [{'name': 'case'}], 'result': {}}]),
         ]
         plan = build_analysis_plan(snapshot(entries), _PROMPT, 16000)
         payload = json.loads(plan.prompts[0].split('# 固定記録の抜粋\n', 1)[1])
         value = unannotate(next(item['value'] for item in payload['records'] if item['evidence_id'] == 'E0001'))
-        self.assertEqual(['bad'], value['testcases'])
+        self.assertNotIn('testcases', value)
         self.assertEqual('bad', value['errors'][0]['received'])
+        self.assertNotIn('unrelated body', plan.prompts[0])
+        self.assertIn('invalid body', plan.prompts[0])
+        citation_id(plan.citations[0], 'E0001', '/testcases/1')
+
+    def test_nested_failed_assertion_prevents_skipping_an_otherwise_passed_run(self):
+        source = snapshot([evidence('E1', 'execution', [
+            {'name': 'failed assertion case', 'status': 'passed', 'steps': [
+                {'status': 'passed', 'assertions': [{'passed': False, 'actual': 'unexpected'}]},
+            ]},
+        ])])
+        source.execution_verdict = 'Pass'
+        plan = build_analysis_plan(source, _PROMPT, 8000)
+        self.assertIn('unexpected', plan.prompts[0])
+
+    def test_failed_round_summary_is_kept_when_the_failed_case_log_is_unavailable(self):
+        source = snapshot([
+            evidence('E1', 'rounds', [{'round_number': 1, 'verdict': 'Fail'}, {'round_number': 2, 'verdict': 'Pass'}]),
+            evidence('E2', 'execution', [{'name': 'OK-only detail', 'status': 'passed'}]),
+        ])
+        source.execution_verdict = 'Pass'
+        plan = build_analysis_plan(source, _PROMPT, 8000)
+        citation_id(plan.citations[0], 'E1', '/0')
+        self.assertNotIn('OK-only detail', plan.prompts[0])
 
     def test_nonstandard_execution_response_is_not_silently_dropped(self):
         value = [{'result': {'scenarios': {'unexpected': 'shape'}}}]
@@ -167,7 +250,7 @@ class FeedbackInputTest(unittest.TestCase):
 
     def test_requirement_eligibility_is_preserved_in_all_split_excerpts(self):
         requirement_kinds = {'requirements', 'requirement_spec', 'product_spec', 'change_spec', 'other'}
-        kinds = [*sorted(requirement_kinds), 'scenarios', 'testcases', 'execution', 'environment_contract', 'analyses']
+        kinds = [*sorted(requirement_kinds), 'execution', 'environment_contract', 'analyses']
         entries = [evidence(f'E{index:04}', kind, {'text': 'shall be 98 ' * 2000 if index == 0 else kind})
                    for index, kind in enumerate(kinds)]
         unavailable = evidence('missing', 'requirement_spec', {})
@@ -297,7 +380,7 @@ class FeedbackInputTest(unittest.TestCase):
             missing_information=[], recommendations=[], retest=[],
         )
         invalid = selected_analysis(FeedbackAnalysis(summary='invalid', findings=[finding], unverified=[]), 'invented')
-        with patch('src.api.feedback_reports.Client') as client:
+        with report_client() as client:
             client.return_value.chat.create.side_effect = [
                 SimpleNamespace(content=FeedbackAnalysis(summary='first', findings=[], unverified=[]).model_dump()),
                 SimpleNamespace(content=invalid.model_dump()),
@@ -320,15 +403,43 @@ class FeedbackReferenceTest(unittest.TestCase):
         )
         return FeedbackAnalysis(summary='Check', findings=[finding], unverified=[])
 
-    def test_all_candidates_are_validated_before_ai_client_is_created(self):
+    def test_application_verdict_requires_observed_io_from_the_same_case_execution(self):
+        source = snapshot([
+            evidence('E0001', 'verification', {'result': {'counts': {'failed': 1}}}),
+            evidence('E0002', 'execution', [{'actual_input': 98}, {'actual_output': 90}]),
+            evidence('E0003', 'requirements', {'text': 'shall be 98'}),
+        ])
+        analysis = self._analysis('1', '/result/counts/failed')
+        finding = analysis.findings[0]
+        finding.requirements = [EvidenceReference(evidence_id='E0003', pointer='/text', quote='shall be 98')]
+        behavior = ApplicationBehavior(
+            verdict='likely_defect', rationale='入力98、出力90', environment_check='未確認',
+            observed_inputs=[{'text': '98', 'evidence': [
+                {'evidence_id': 'E0002', 'pointer': '/0/actual_input', 'quote': '98'},
+            ]}],
+            observed_outputs=[{'text': '90', 'evidence': [
+                {'evidence_id': 'E0002', 'pointer': '/1/actual_output', 'quote': '90'},
+            ]}],
+            test_side_facts=[],
+        )
+        finding.application_behavior = behavior
+        with self.assertRaisesRegex(ValueError, '同じケース実行'):
+            validate_references(source, analysis)
+        behavior.observed_inputs.clear()
+        with self.assertRaisesRegex(ValueError, '実測の入力・出力と要求'):
+            validate_references(source, analysis)
+        behavior.verdict = 'inconclusive'
+        validate_references(source, analysis)
+
+    def test_all_candidates_are_validated_before_any_ai_request(self):
         source = snapshot([evidence('E0001', 'verification', {'value': 'original'})])
         plan = build_analysis_plan(source, _PROMPT, 8000)
         next(iter(plan.citations[0].values())).quote = 'invented'
         with patch('src.api.feedback_reports.build_analysis_plan', return_value=plan):
-            with patch('src.api.feedback_reports.Client') as client:
+            with report_client() as client:
                 with self.assertRaisesRegex(ValueError, '引用が参照位置'):
                     analyze_snapshot(source)
-                client.assert_not_called()
+                client.return_value.chat.create.assert_not_called()
 
     def test_conflicting_candidate_ids_across_batches_are_rejected(self):
         source = snapshot([evidence('E0001', 'verification', {'first': 'a', 'second': 'b'})])
@@ -347,7 +458,7 @@ class FeedbackReferenceTest(unittest.TestCase):
         identifier = citation_id(plan.citations[0], 'E0001', '/result/approval/final_verdict')
         analysis = self._analysis('Fail', '/result/approval/final_verdict')
         selection = selected_analysis(analysis, identifier)
-        with patch('src.api.feedback_reports.Client') as client:
+        with report_client() as client:
             client.return_value.chat.create.return_value = SimpleNamespace(content=selection)
             resolved = analyze_snapshot(source)
         reference = resolved.findings[0].facts[0].evidence[0]
@@ -393,19 +504,20 @@ class FeedbackReferenceTest(unittest.TestCase):
     def test_scenario_reference_is_reanalyzed_without_relaxing_requirement_validation(self):
         source = snapshot([
             evidence('E0001', 'verification', {'result': {'counts': {'failed': 1}}}),
-            evidence('E0009', 'scenarios', {'text': 'expected 98'}),
+            evidence('E0009', 'scenarios', {'items': [{'scenario_id': 'scenario', 'summary': 'expected 98'}]}),
+            evidence('E0010', 'execution', [{'scenario_id': 'scenario', 'status': 'failed'}]),
             evidence('E0018', 'requirement_spec', {'text': 'shall be 98'}),
         ])
         invalid = self._analysis('1', '/result/counts/failed')
         invalid.findings[0].requirements = [
-            EvidenceReference(evidence_id='E0009', pointer='/text', quote='expected 98'),
+            EvidenceReference(evidence_id='E0009', pointer='/items/0/summary', quote='expected 98'),
         ]
         catalog = build_analysis_plan(source, _PROMPT, 16000 - 1024).citations[0]
         fact_id = citation_id(catalog, 'E0001', '/result/counts/failed')
-        scenario_id = citation_id(catalog, 'E0009', '/text')
+        scenario_id = citation_id(catalog, 'E0009', '/items/0/summary')
         requirement_id = citation_id(catalog, 'E0018', '/text')
         messages = []
-        with patch('src.api.feedback_reports.Client') as client:
+        with report_client() as client:
             client.return_value.chat.create.side_effect = [
                 SimpleNamespace(content=selected_analysis(invalid, fact_id, scenario_id)),
                 SimpleNamespace(content=selected_analysis(invalid, fact_id, requirement_id)),
@@ -423,17 +535,19 @@ class FeedbackReferenceTest(unittest.TestCase):
     def test_invalid_requirement_reference_after_reanalysis_is_not_dropped(self):
         source = snapshot([
             evidence('E0001', 'verification', {'result': {'counts': {'failed': 1}}}),
-            evidence('E0009', 'scenarios', {'text': 'expected 98'}),
+            evidence('E0009', 'scenarios', {'items': [{'scenario_id': 'scenario', 'summary': 'expected 98'}]}),
+            evidence('E0010', 'execution', [{'scenario_id': 'scenario', 'status': 'failed'}]),
         ])
         invalid = self._analysis('1', '/result/counts/failed')
         invalid.findings[0].requirements = [
-            EvidenceReference(evidence_id='E0009', pointer='/text', quote='expected 98'),
+            EvidenceReference(evidence_id='E0009', pointer='/items/0/summary', quote='expected 98'),
         ]
         catalog = build_analysis_plan(source, _PROMPT, 16000 - 1024).citations[0]
         selection = selected_analysis(
-            invalid, citation_id(catalog, 'E0001', '/result/counts/failed'), citation_id(catalog, 'E0009', '/text'),
+            invalid, citation_id(catalog, 'E0001', '/result/counts/failed'),
+            citation_id(catalog, 'E0009', '/items/0/summary'),
         )
-        with patch('src.api.feedback_reports.Client') as client:
+        with report_client() as client:
             client.return_value.chat.create.return_value = SimpleNamespace(content=selection)
             with self.assertRaisesRegex(ValueError, '要求以外'):
                 analyze_snapshot(source)
@@ -517,6 +631,17 @@ class FeedbackRateLimitTest(unittest.TestCase):
         sleep.assert_called_once_with(12.0)
         self.assertTrue(any('12秒待機' in item for item in messages))
 
+    def test_recovers_after_more_than_three_retries_and_five_minutes_of_waiting(self):
+        result = SelectedAnalysis(summary='ok', findings=[], unverified=[])
+        waits = [360, 60, 60, 60]
+        errors = [rate_error({'retry-after': str(seconds)}) for seconds in waits]
+        client = self._client([*errors, SimpleNamespace(content=result.model_dump())])
+        with patch('src.api.feedback_reports.time.sleep') as sleep:
+            response = _analyze_batch(client, 'unchanged evidence', 2, 3, Mock())
+        self.assertEqual(result, response)
+        self.assertEqual(waits, [call.args[0] for call in sleep.call_args_list])
+        self.assertEqual(['unchanged evidence'] * 5, [call.args[0] for call in client.chat.create.call_args_list])
+
     def test_millisecond_and_http_date_wait_headers(self):
         self.assertEqual(2.5, _retry_delay(rate_error({'retry-after-ms': '2500'}), 0))
         with patch('src.api.feedback_reports.datetime') as clock:
@@ -534,15 +659,15 @@ class FeedbackRateLimitTest(unittest.TestCase):
             self.assertEqual(60.0, _retry_delay(rate_error({'retry-after-ms': 'nan'}), 0))
 
     def test_continuous_rate_limit_stops_without_success_fallback(self):
-        client = self._client([rate_error({'retry-after': '1'})] * 4)
+        client = self._client([rate_error({'retry-after': '300'})] * 4)
         with patch('src.api.feedback_reports.time.sleep') as sleep:
-            with self.assertRaisesRegex(RuntimeError, 'トークン上限が継続'):
+            with self.assertRaisesRegex(RuntimeError, '待機上限.*900秒'):
                 _analyze_batch(client, 'prompt', 1, 1, Mock())
         self.assertEqual(4, client.chat.create.call_count)
-        self.assertEqual(3, sleep.call_count)
+        self.assertEqual([300, 300, 300], [call.args[0] for call in sleep.call_args_list])
 
     def test_server_wait_beyond_budget_is_not_shortened_and_retried(self):
-        client = self._client([rate_error({'retry-after': '301'})])
+        client = self._client([rate_error({'retry-after': '901'})])
         with patch('src.api.feedback_reports.time.sleep') as sleep:
             with self.assertRaises(RuntimeError):
                 _analyze_batch(client, 'prompt', 1, 1, Mock())

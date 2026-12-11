@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from src.creators.testcase_creator import (
     TestcaseCreator as Creator,
@@ -47,6 +47,16 @@ class TestTestcaseCreator(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_generate_requests_paired_boundary_observations_without_inventing_signals(self):
+        create = Mock(return_value=FakeChat().create(''))
+        rules = 'app_input と app_output は I/F 資料で実測可能。internal_register は非公開。'
+        with patch.object(Creator, '_generation_client', return_value=SimpleNamespace(chat=SimpleNamespace(create=create))):
+            Creator(rules).generate(self.scenarios)
+        prompt = create.call_args.args[0]
+        for expected in [rules, '同じテストケース実行', '操作前後', '対象が実際に受け取った入力',
+                         '対象が実際に出した出力', '観測できない', '観測点を捏造しない']:
+            self.assertIn(expected, prompt)
+
     def test_generate_retries_and_writes_progress_checkpoint(self):
         chat = FakeChat(failures=1)
         client = SimpleNamespace(chat=chat)
@@ -78,9 +88,35 @@ class TestTestcaseCreator(unittest.TestCase):
         self.assertEqual(raised.exception.code, 'TESTCASE_GENERATION_FAILED')
         self.assertEqual(raised.exception.details['attempts'], 3)
 
+    def test_generate_retries_invalid_payload_json_without_advancing_progress(self):
+        valid = FakeChat().create('')
+        invalid = SimpleNamespace(content={'items': [{'name': 'case-1', 'payload_json': '{} {}'}]})
+        chat = SimpleNamespace(create=Mock(side_effect=[invalid, valid]))
+        progress = Mock()
+        with patch.object(Creator, '_generation_client', return_value=SimpleNamespace(chat=chat)):
+            groups = Creator('api').generate(self.scenarios, progress=progress)
+
+        self.assertEqual(chat.create.call_count, 2)
+        self.assertEqual([call.args for call in progress.call_args_list], [(0, 1), (1, 1)])
+        self.assertIs(groups[0][0]['payload']['flags'][0], True)
+
+    def test_generate_reports_scenario_when_payload_json_remains_invalid(self):
+        payload = '{}' + ' ' * 444 + '{}'
+        response = SimpleNamespace(content={'items': [{'name': 'case-1', 'payload_json': payload}]})
+        chat = SimpleNamespace(create=Mock(return_value=response))
+        with patch.object(Creator, '_generation_client', return_value=SimpleNamespace(chat=chat)):
+            with self.assertRaises(GenerationError) as raised:
+                Creator('api').generate(self.scenarios)
+
+        self.assertEqual(chat.create.call_count, 3)
+        self.assertEqual(raised.exception.code, 'TESTCASE_GENERATION_FAILED')
+        self.assertEqual(raised.exception.details['scenario_number'], 1)
+        self.assertEqual(raised.exception.details['reason'], 'Extra data: line 1 column 447 (char 446)')
+
     @patch('src.creators.testcase_creator.Client')
     def test_both_repair_paths_preserve_payload_types_and_traceability(self, client):
-        client.return_value.chat = FakeChat()
+        create = Mock(side_effect=FakeChat().create)
+        client.return_value.chat.create = create
         original = [{'name': 'case-1', 'testcase_id': 'stable-id', 'scenario_id': 's1', 'viewpoint_ids': ['v1']}]
         creator = Creator('network API')
         results = [creator.repair(original, {}), creator.repair_validation_errors(original, [])]
@@ -89,6 +125,8 @@ class TestTestcaseCreator(unittest.TestCase):
             self.assertIsNone(cases[0]['payload']['optional'])
             self.assertEqual('stable-id', cases[0]['testcase_id'])
             self.assertEqual('s1', cases[0]['scenario_id'])
+        for call in create.call_args_list:
+            self.assertIn('影響を受けない境界観測を維持', call.args[0])
 
     def test_generate_does_not_retry_bad_request(self):
         class BadRequestError(Exception):

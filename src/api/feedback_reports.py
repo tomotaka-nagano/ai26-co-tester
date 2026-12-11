@@ -3,6 +3,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -20,8 +21,9 @@ from src.api.feedback_evidence import EvidenceCollector
 from src.api.feedback_markdown import render_markdown
 from src.api.feedback_input import build_analysis_plan, request_tokens
 from src.api.feedback_models import (
-    REQUIREMENT_KINDS, CitationSelection, EvidenceReference, FeedbackAnalysis, FeedbackFinding, FeedbackReport,
-    FeedbackReportState, ReportSnapshot, SelectedAnalysis, SelectedFinding,
+    REQUIREMENT_KINDS, ApplicationBehavior, CitationSelection, Evidence, EvidenceReference, FeedbackAnalysis,
+    FeedbackFinding, FeedbackReport, FeedbackReportState, ReportSnapshot, SelectedAnalysis, SelectedFact,
+    SelectedFinding, SupportedFact,
 )
 from src.api.feedback_repository import FeedbackRepository
 from src.api.repository import VerificationRepository
@@ -31,9 +33,15 @@ logger = logging.getLogger(__name__)
 REPORT_MODEL = 'gpt-6-luna'
 ALLOWED_STATUSES = {'awaiting_result_approval', 'completed', 'completed_ok', 'completed_ng', 'error'}
 _REQUEST_LOCK = threading.Lock()
-_MAX_RATE_RETRIES = 3
-_MAX_RATE_WAIT = 300
+_MAX_RATE_WAIT = 900
 _REFERENCE_RETRY_RESERVE = 1024
+_INPUT_LIMIT_ENV = 'CO_TEST_REPORT_MAX_INPUT_TOKENS'
+_EXECUTED_CASE_PATH = re.compile(r'^/\d+(?:/result/scenarios/\d+)?(?=/|$)')
+_OBSERVED_IO_PATH = re.compile(
+    r'^/\d+(?:/result/scenarios/\d+)?(?:/steps/\d+(?:/assertions/\d+)?)?'
+    r'/(?P<field>actual|actual_value|actual_inputs?|actual_outputs?)(?:/|$)'
+)
+_ASSERTION_PATH = re.compile(r'^/\d+(?:/result/scenarios/\d+)?/steps/\d+/assertions/\d+$')
 
 
 class FeedbackReportService:
@@ -134,11 +142,16 @@ def analyze_snapshot(
 ) -> FeedbackAnalysis:
     notify = progress or logger.info
     notify('証拠の抜粋とAI入力の分割を準備しています')
-    limit = int(os.getenv('CO_TEST_REPORT_MAX_INPUT_TOKENS', '16000'))
+    client = Client(REPORT_MODEL)
+    limit = _report_input_limit(client)
     plan = build_analysis_plan(snapshot, _PROMPT, limit - _REFERENCE_RETRY_RESERVE)
+    if not plan.prompts:
+        return FeedbackAnalysis(
+            summary='記録された実行結果にNG・実行不能・結果不明はありません。AIによる個別分析は実施していません。',
+            findings=[], unverified=plan.notes,
+        )
     notify('すべての引用候補を元の証拠と照合しています')
     _validate_catalogs(snapshot, plan.citations)
-    client = Client(REPORT_MODEL)
     results: list[FeedbackAnalysis] = []
     for index, prompt in enumerate(plan.prompts, start=1):
         analysis = _analyze_validated_batch(
@@ -146,6 +159,19 @@ def analyze_snapshot(
         )
         results.append(analysis)
     return _merge_analyses(results, plan.notes)
+
+
+def _report_input_limit(client: Client) -> int:
+    limit = client.context_window - client.max_output_tokens
+    if client.max_output_tokens <= 0 or limit <= _REFERENCE_RETRY_RESERVE:
+        raise ValueError('env.toml の context_window と max_output_tokens を確認してください。分析用の入力枠が不足しています')
+    override = os.getenv(_INPUT_LIMIT_ENV)
+    if override is None:
+        return limit
+    try:
+        return min(limit, int(override))
+    except ValueError as error:
+        raise ValueError(f'{_INPUT_LIMIT_ENV} には整数を指定してください') from error
 
 
 def _validate_catalogs(snapshot: ReportSnapshot, catalogs: list[dict[str, EvidenceReference]]) -> None:
@@ -187,12 +213,22 @@ def _resolve_analysis(
 
 
 def _resolve_finding(finding: SelectedFinding, citations: dict[str, EvidenceReference]) -> FeedbackFinding:
+    behavior = finding.application_behavior
     return FeedbackFinding.model_validate({
         **finding.model_dump(),
-        'facts': [{'text': fact.text, 'evidence': [_resolve_selection(ref, citations) for ref in fact.evidence]}
-                  for fact in finding.facts],
+        'facts': [_resolve_fact(fact, citations) for fact in finding.facts],
         'requirements': [_resolve_selection(ref, citations) for ref in finding.requirements],
+        'application_behavior': ApplicationBehavior(
+            verdict=behavior.verdict, rationale=behavior.rationale, environment_check=behavior.environment_check,
+            observed_inputs=[_resolve_fact(fact, citations) for fact in behavior.observed_inputs],
+            observed_outputs=[_resolve_fact(fact, citations) for fact in behavior.observed_outputs],
+            test_side_facts=[_resolve_fact(fact, citations) for fact in behavior.test_side_facts],
+        ),
     })
+
+
+def _resolve_fact(fact: SelectedFact, citations: dict[str, EvidenceReference]) -> SupportedFact:
+    return SupportedFact(text=fact.text, evidence=[_resolve_selection(ref, citations) for ref in fact.evidence])
 
 
 def _resolve_selection(selection: CitationSelection, citations: dict[str, EvidenceReference]) -> EvidenceReference:
@@ -208,6 +244,7 @@ def _reference_retry_prompt(prompt: str, error: ValueError, limit: int) -> str:
         '以下の同じ証拠だけを使い、各値に付いた候補IDだけで全指摘を再分析してください。\n'
         '要求の参照はrequirement_eligible=trueの候補IDだけです。\n'
         'シナリオや実行結果を要求に置き換えず、要求がなければrequirements=[]として不足情報に記載してください。\n'
+        '入出力の観測には実行結果の実測値だけを引用し、判断に必要な根拠が足りなければinconclusiveにしてください。\n'
         '候補IDを再確認し、参照位置・引用文字列を自作せず、証拠のない断定はしないでください。\n\n'
     )
     if request_tokens(correction + prompt) > limit:
@@ -221,24 +258,26 @@ def _analyze_batch(
     notify(f'AI呼び出しを待っています（分割 {index}/{total}）')
     with _REQUEST_LOCK:
         waited = 0.0
-        for attempt in range(_MAX_RATE_RETRIES + 1):
+        attempt = 0
+        while True:
             notify(f'分割 {index}/{total} を分析しています')
             try:
                 response = client.chat.create(prompt, response_format=SelectedAnalysis)
                 return SelectedAnalysis.model_validate(response.content)
             except RateLimitError as error:
                 delay = _retry_delay(error, attempt)
-                if attempt == _MAX_RATE_RETRIES or waited + delay > _MAX_RATE_WAIT:
+                if waited + delay > _MAX_RATE_WAIT:
                     raise RuntimeError(
-                        'AIのトークン上限が継続しているためレポート生成を停止しました。'
-                        '時間を空けて再生成するか、入力上限の削減・サービスのTPM割当の確認が必要です。'
+                        f'AIのレート制限（HTTP 429）が継続し、次の再試行は待機上限（合計{_MAX_RATE_WAIT}秒）を'
+                        f'超えるためレポート生成を停止しました（分割 {index}/{total}）。'
+                        '時間を空けて再生成するか、入力上限・サービスのTPM/RPM割当を確認してください。'
                     ) from error
                 message = f'AIの利用上限のため約{delay:.0f}秒待機して再試行します（分割 {index}/{total}）'
                 logger.warning('%s', message)
                 notify(message)
                 time.sleep(delay)
                 waited += delay
-    raise RuntimeError('AIの分割分析が終了しませんでした')
+                attempt += 1
 
 
 def _retry_delay(error: RateLimitError, attempt: int) -> float:
@@ -254,7 +293,7 @@ def _retry_delay(error: RateLimitError, attempt: int) -> float:
             return max(1.0, seconds)
         except (ValueError, TypeError, OverflowError) as failure:
             logger.warning('Invalid %s header: %s', name, failure)
-    return 60.0 * (2 ** attempt)
+    return 60.0 * (2 ** min(attempt, 2))
 
 
 def _parse_retry_after(value: str) -> float:
@@ -290,9 +329,59 @@ def validate_references(snapshot: ReportSnapshot, analysis: FeedbackAnalysis) ->
         references = [*finding.requirements, *[ref for fact in finding.facts for ref in fact.evidence]]
         for reference in references:
             _validate_reference(evidence, reference)
+        if finding.application_behavior is not None:
+            _validate_application_behavior(evidence, finding, finding.application_behavior)
 
 
-def _validate_reference(evidence: dict, reference: EvidenceReference) -> None:
+def _validate_application_behavior(
+    evidence: dict[str, Evidence], finding: FeedbackFinding, behavior: ApplicationBehavior,
+) -> None:
+    inputs = _observed_locations(evidence, behavior.observed_inputs, 'input')
+    outputs = _observed_locations(evidence, behavior.observed_outputs, 'output')
+    if inputs & outputs:
+        raise ValueError('同じ観測値をアプリケーションの入力と出力の両方には使えません')
+    if behavior.verdict != 'inconclusive' and not (inputs and outputs and finding.requirements):
+        raise ValueError('アプリケーションの振る舞いの判定には実測の入力・出力と要求の引用が必要です')
+    if behavior.verdict != 'inconclusive' and not (_observed_cases(inputs) & _observed_cases(outputs)):
+        raise ValueError('アプリケーションの振る舞いの判定には同じケース実行の入力・出力が必要です')
+    for fact in behavior.test_side_facts:
+        for reference in fact.evidence:
+            _validate_reference(evidence, reference)
+
+
+def _observed_cases(locations: set[tuple[str, str]]) -> set[tuple[str, str]]:
+    return {(evidence_id, match.group()) for evidence_id, pointer in locations
+            if (match := _EXECUTED_CASE_PATH.match(pointer))}
+
+
+def _observed_locations(
+    evidence: dict[str, Evidence], facts: list[SupportedFact], direction: Literal['input', 'output'],
+) -> set[tuple[str, str]]:
+    locations = set()
+    for fact in facts:
+        for reference in fact.evidence:
+            value = _validate_reference(evidence, reference)
+            item = evidence[reference.evidence_id]
+            location = _observed_location(reference.pointer, value, direction) if item.kind == 'execution' else None
+            if location is None:
+                raise ValueError(f'アプリケーションの{direction}の実測値ではありません: '
+                                 f'{reference.evidence_id}#{reference.pointer}')
+            locations.add((reference.evidence_id, location))
+    return locations
+
+
+def _observed_location(pointer: str, value: object, direction: Literal['input', 'output']) -> str | None:
+    if value is None:
+        return None
+    match = _OBSERVED_IO_PATH.match(pointer)
+    if match and match['field'] in {'actual', 'actual_value', f'actual_{direction}', f'actual_{direction}s'}:
+        return pointer
+    if _ASSERTION_PATH.fullmatch(pointer) and isinstance(value, dict) and value.get('actual') is not None:
+        return f'{pointer}/actual'
+    return None
+
+
+def _validate_reference(evidence: dict[str, Evidence], reference: EvidenceReference) -> object:
     item = evidence.get(reference.evidence_id)
     if item is None or item.format == 'unavailable':
         raise ValueError(f'参照できない証拠です: {reference.evidence_id}')
@@ -304,6 +393,7 @@ def _validate_reference(evidence: dict, reference: EvidenceReference) -> None:
         raise ValueError('テキストの参照には空のJSON Pointerを指定してください')
     if not _matches_quote(value, reference.quote):
         raise ValueError(f'引用が参照位置の内容と一致しません: {reference.evidence_id}#{reference.pointer}')
+    return value
 
 
 def _matches_quote(value: object, quote: str) -> bool:
@@ -337,18 +427,37 @@ _PROMPT = """\
 入力のcontext/recordsは元証拠の抜粋です。valueの各値は{citation_id, value}の引用候補で表示されます。
 これは原文の構造にアプリが候補IDを付けたもので、候補のvalueが元の値です。
 長い文字列のtext_chunksは同じ原文の連続した候補です。候補IDのない空白値は引用できません。
-facts.evidenceとrequirementsでは、候補のcitation_idだけを選択してください。
+facts.evidence、requirements、application_behavior内の各evidenceでは候補のcitation_idだけを選択してください。
 evidence_id・pointer・quoteはアプリが復元します。これらを回答に生成してはいけません。
 この分割に列挙されていない候補IDや、metadataの内容から作った参照を使ってはいけません。
 文字列は最大500文字の原文候補に分かれています。必要なら複数の候補IDを選び、引用を連結・言い換えないでください。
 groupが同じ記録は同じケースの実行・入力です。別groupの結果と混同しないでください。
 contextには別cycleの資料もあるため、必ず対象記録と同じcycleの資料を選んでください。
 この分割に要求やI/F根拠がない場合は未確認とし、原因や解消を断定しないでください。
+指摘はNG・実行不能・結果不明・検証処理のエラーとその調査に限定してください。
+OKの記録は対象ケースの再実行との比較に使い、OKのみの箇所や無関係な要求は指摘しないでください。
 
 指摘ごとに製品(product)、環境(environment)、ケース(testcase)、要求(requirement)、不明(unknown)を分類します。
 提出先audiencesはproduct/environmentの片方または両方。要求の曖昧さや不明事項を無理に二分しないでください。
 複数の原因を1件に押し込めず独立した指摘に分け、問題がなければfindings=[]にしてください。
 過去のAI分析は参考情報であり、その推測を観測事実に昇格させないでください。
+
+各指摘のapplication_behaviorでは、テスト対象アプリケーションの境界で実測された入力と出力を切り分けます。
+observed_inputsとobserved_outputsは同一実行の対象信号、時点またはステップ、変化前後の値を観測順に記載します。
+片側または変化前後の値が記録されていなければ補わず、記録された値だけを引用し、不足を明示してください。
+引用できるのは実行結果のactual系の値、またはactualを含むアサーション全体です。
+信号が実際にアプリの境界にあることを要求やI/F仕様で確認し、方向や測定箇所を区別できなければその欄は空にしてください。
+実行入力スナップショットの操作・設定値、アサーションのexpected、Pass/Fail、実行時刻だけを実測値にしないでください。
+同じ値を入力と出力に流用せず、異なるケース・cycle・ラウンドの値を1回の値変化として扱わないでください。
+test_side_factsには操作指示、環境設定、信号の変換・計測位置、期待値、待ち時間などテスト側の引用可能な事実を記載します。
+environment_checkでは、観測差がアプリ内の振る舞いなのか、環境・計測・テストケースでも説明できるかを述べ、未確認事項を分けます。
+verdictは境界の入出力・要求を比較し、不一致が観測され環境などの説明を除外できるならobserved_defect、
+不一致があり別要因が残るがアプリ側が有力な独立根拠があるならlikely_defect、観測範囲で要求どおりならas_expectedです。
+いずれにも実測の入力・出力と要求の引用が必要です。根拠不足やアプリ側とテスト側を区別できなければinconclusiveです。
+as_expectedは今回観測した範囲に限り、製品全体に不具合がないとは述べないでください。
+アプリの観測が要求どおりでも、環境やケースに原因があるとは自動的に判断せず、テスト側の根拠がある場合だけ分類してください。
+判定保留なら、追加で観測すべきアプリ境界の信号・時点・測定箇所をmissing_informationとretestに記載してください。
+NGだけでアプリ側に分類しないでください。提出先への調査提案は原因の断定とは別です。
 
 factsは実在する引用候補の選択を必須とし、原因仮説(hypotheses)と区別してください。
 facts.textは選んだ原文から確認できる観測事実だけにしてください。
@@ -363,7 +472,7 @@ scenarios・testcases・execution・環境契約・既存AI分析は要求資料
 修正提案には影響と優先度の理由、追加取得すべき情報、修正後の再検証・回帰テストを含めてください。
 confidenceは原因仮説の信頼度であり、証明ではありません。
 
-すべての実行履歴を見て、解消済み(resolved)・未解消(open)・確認待ち(needs_confirmation)を区別してください。
+提示された対象ケースの実行履歴から、解消済み(resolved)・未解消(open)・確認待ち(needs_confirmation)を区別してください。
 各ログのcycle、実行ラウンド、ケース版を混同せず、修正前後を比較してください。
 要求や環境契約も必ず対象の実行と同じcycleの証拠を使用し、別cycleの要求で過去の結果を判定しないでください。
 ケースを変更して成功しただけで製品不具合が解消したとは判断しないでください。

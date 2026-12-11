@@ -20,7 +20,25 @@ from src.api.repository import VerificationRepository
 from src.api.service import VerificationService
 
 
+REQUIREMENT_QUESTIONS = [
+    {
+        'kind': 'ambiguity',
+        'requirement': 'REQ-1: 復旧時の設定',
+        'question': '停電復旧時にどの設定を使用しますか？',
+        'options': ['前回の設定を復元する', '初期設定に戻す'],
+    },
+    {
+        'kind': 'contradiction',
+        'requirement': 'REQ-2 と REQ-3: タイマー',
+        'question': 'タイマーの保持時間は何秒ですか？',
+        'options': ['30秒', '60秒'],
+    },
+]
+
+
 class FakePipeline:
+    scenario_questions: list[dict] = []
+
     def generate(
         self, _request, work_dir: Path, _progress=None, _canceled=None
     ) -> dict[str, str]:
@@ -47,7 +65,10 @@ class FakePipeline:
         scenarios = work_dir / 'scenarios.json'
         judgments = work_dir / 'llm-judgments.json'
         scenarios.write_text(
-            '{"items": [{"summary": "scenario-1", "viewpoints": ["view-1"]}]}',
+            json.dumps({
+                'items': [{'summary': 'scenario-1', 'viewpoints': ['view-1']}],
+                'questions': self.scenario_questions,
+            }),
             encoding='utf-8',
         )
         judgments.write_text('[]', encoding='utf-8')
@@ -437,6 +458,66 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(1, current['revision'])
         self.assertEqual('scenario-1', current['scenarios'][0]['summary'])
 
+    def test_initial_questions_require_all_answers_and_an_accepted_proposal(self):
+        self.service.pipeline.scenario_questions = REQUIREMENT_QUESTIONS
+        verification_id = self._create_scenario_review()
+        url = f'/verifications/{verification_id}/scenarios'
+        review = self.client.get(url).json()
+        first, second = [item['question_id'] for item in review['questions']]
+        self.assertNotEqual(first, second)
+        persisted = VerificationRepository(self.root / 'jobs.db').latest_scenario_revision(verification_id)
+        self.assertEqual(review['questions'], persisted['questions'])
+        self.assertEqual(409, self.client.post(f'{url}/approve').status_code)
+        for invalid, status in [
+            ({first: '前回の設定を復元する'}, 409),
+            ({first: '前回の設定を復元する', 'old-id': '45秒'}, 409),
+            ({first: '前回の設定を復元する', second: '   '}, 422),
+        ]:
+            response = self.client.post(f'{url}/messages', json={'base_revision': 1, 'answers': invalid})
+            self.assertEqual(status, response.status_code)
+        self.assertEqual([], self.client.get(url).json()['messages'])
+
+        payload = {'base_revision': 1, 'answers': {first: '前回の設定を復元する', second: '45秒'}}
+        proposal = self.client.post(f'{url}/messages', json=payload).json()
+        pending = self.client.get(url).json()
+        self.assertEqual(review['scenarios'], pending['scenarios'])
+        self.assertIn('回答: 45秒', proposal['reply'])
+        self.assertIn('REQ-1: 復旧時の設定', proposal['reply'])
+        self.assertEqual(409, self.client.post(f'{url}/approve').status_code)
+        self.client.post(f'{url}/proposals/{proposal["proposal_id"]}/reject')
+        self.assertEqual(review['questions'], self.client.get(url).json()['questions'])
+        self.assertEqual(409, self.client.post(f'{url}/approve').status_code)
+
+        proposal = self.client.post(f'{url}/messages', json=payload).json()
+        accepted = self.client.post(f'{url}/proposals/{proposal["proposal_id"]}/accept').json()
+        self.assertEqual([], accepted['questions'])
+        self.assertEqual('scenario-1-revised', accepted['scenarios'][0]['summary'])
+        self.assertEqual(202, self.client.post(f'{url}/approve').status_code)
+
+    def test_refinement_questions_are_shown_without_changing_the_scenario(self):
+        verification_id = self._create_scenario_review()
+        url = f'/verifications/{verification_id}/scenarios'
+        result = {
+            'reply': '確認が必要です',
+            'reason': '',
+            'scenarios': [],
+            'questions': REQUIREMENT_QUESTIONS[:1],
+        }
+        with patch.object(self.service.pipeline, 'refine_scenarios', return_value=result) as refine:
+            review = self.client.post(f'{url}/messages', json={'base_revision': 1, 'message': '復旧を追加'}).json()
+            self.assertEqual('scenario-1', review['scenarios'][0]['summary'])
+            self.assertEqual([], review['proposals'])
+            self.assertEqual(409, self.client.post(f'{url}/approve').status_code)
+            question_id = review['questions'][0]['question_id']
+            result['questions'] = REQUIREMENT_QUESTIONS[1:]
+            response = self.client.post(
+                f'{url}/messages', json={'base_revision': 1, 'answers': {question_id: '前回の設定を復元する'}}
+            )
+            updated = response.json()
+            self.assertEqual('contradiction', updated['questions'][0]['kind'])
+            self.assertEqual('復旧を追加', refine.call_args.args[2][0]['content'])
+            self.assertEqual(updated['questions'], self.client.get(url).json()['questions'])
+
     def test_result_approval_completes_with_ok(self):
         self.payload['require_result_approval'] = True
         verification_id = self.client.post('/verifications', json=self.payload).json()[
@@ -493,6 +574,52 @@ class ApiTest(unittest.TestCase):
             f'/verifications/{verification_id}/scenarios'
         ).json()
         self.assertEqual(2, scenarios['revision'])
+
+    def test_result_approval_restarts_execution_with_existing_cases_and_new_round(self):
+        self.payload['require_result_approval'] = True
+        verification_id = self.client.post('/verifications', json=self.payload).json()['verification_id']
+        self._wait_for(verification_id, 'awaiting_result_approval')
+        url = f'/verifications/{verification_id}'
+        first = self.client.get(f'{url}/artifacts').json()
+        report_path = Path(self.client.get(f'{url}/result').json()['report_path'])
+        original_report = report_path.read_bytes()
+        log_path = Path(first['execution_log_path'])
+        original_log = log_path.read_bytes()
+        with patch.object(self.service.pipeline, 'generate') as generate:
+            response = self.client.post(f'{url}/result-approval', json={'action': 'restart_from_execution'})
+            self.assertEqual(202, response.status_code)
+            self.assertEqual(verification_id, response.json()['verification_id'])
+            self._wait_for(verification_id, 'awaiting_result_approval')
+            generate.assert_not_called()
+
+        second = self.client.get(f'{url}/artifacts').json()
+        self.assertEqual(first['testcases'], second['testcases'])
+        self.assertEqual(first['testcase_revisions'], second['testcase_revisions'])
+        self.assertEqual([1, 2], [item['round_number'] for item in second['execution_rounds']])
+        self.assertEqual([1, 2], [item['round_number'] for item in second['execution_logs']])
+        self.assertEqual(2, self.repository.get(verification_id)['cycle_number'])
+        self.assertEqual(original_report, report_path.read_bytes())
+        self.assertEqual(original_log, log_path.read_bytes())
+
+    def test_retry_testcase_generation_reuses_approved_scenarios_after_error(self):
+        verification_id = self._create_scenario_review()
+        url = f'/verifications/{verification_id}'
+        with patch.object(self.service.pipeline, 'generate_testcases', side_effect=ValueError('Extra data')):
+            self.client.post(f'{url}/scenarios/approve')
+            state = self._wait_for(verification_id, 'error')
+        self.assertTrue(state['can_retry_testcase_generation'])
+        response = self.client.post(f'{url}/result-approval', json={'action': 'restart_from_execution'})
+        self.assertEqual(409, response.status_code)
+
+        with patch.object(self.service.pipeline, 'generate_scenarios') as generate_scenarios:
+            response = self.client.post(f'{url}/result-approval', json={'action': 'retry_testcase_generation'})
+            self.assertEqual(202, response.status_code)
+            self.assertEqual(verification_id, response.json()['verification_id'])
+            state = self._wait_for(verification_id, 'completed')
+            generate_scenarios.assert_not_called()
+        self.assertFalse(state['can_retry_testcase_generation'])
+        self.assertIsNone(state['error'])
+        self.assertEqual(1, self.client.get(f'{url}/scenarios').json()['revision'])
 
     def test_testcase_defect_is_repaired_and_rerun(self):
         runner = RepairingRunner()

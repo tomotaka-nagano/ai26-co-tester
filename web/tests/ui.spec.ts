@@ -87,6 +87,69 @@ test('processing view describes its phase and reports workflow progress', async 
   await expect(page.getByRole('progressbar', { name: '検証進捗' }).last()).toHaveAttribute('aria-valuenow', '12')
 })
 
+test('requirement questions support suggested and custom answers before scenario approval', async ({ page }) => {
+  const path = '**/verifications/clarification'
+  const review = {
+    verification_id: 'clarification',
+    revision: 1,
+    scenarios: [{ summary: '現在のシナリオ', viewpoints: [] }],
+    messages: [],
+    proposals: [] as Array<{ proposal_id: string; status: string; reason: string; changes: [] }>,
+    questions: [
+      { question_id: 'recovery', kind: 'ambiguity', requirement: 'REQ-1', question: '復旧時の設定は？', options: ['設定を復元'] },
+      { question_id: 'timer', kind: 'contradiction', requirement: 'REQ-2、REQ-3', question: 'タイマーの時間は？', options: ['30秒', '60秒'] },
+    ],
+  }
+  await page.route(path, (route) => route.fulfill({ json: {
+    status: 'reviewing_scenarios', progress: { total: 0, completed: 0 },
+  } }))
+  await page.route(`${path}/scenarios`, (route) => route.fulfill({ json: review }))
+  await page.route(`${path}/scenarios/messages`, (route) => {
+    expect(route.request().postDataJSON()).toEqual({
+      base_revision: 1,
+      answers: { recovery: '設定を復元', timer: '45秒' },
+    })
+    const proposal = { proposal_id: 'review-answers', status: 'pending', reason: '回答に基づく見直し', changes: [] as [] }
+    review.proposals.push(proposal)
+    return route.fulfill({ json: proposal })
+  })
+  await page.route(`${path}/scenarios/proposals/review-answers/accept`, (route) => {
+    review.questions = []
+    review.proposals = []
+    review.revision = 2
+    review.scenarios = [{ summary: '45秒後にタイマーを確認', viewpoints: [] }]
+    return route.fulfill({ json: review })
+  })
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(`${url}?verification=clarification`)
+  await expect(page.getByRole('heading', { name: '要求の確認' })).toBeVisible()
+  await expect(page.getByText('REQ-2、REQ-3')).toBeVisible()
+  const approve = page.getByRole('button', { name: 'シナリオを確定' })
+  const send = page.getByRole('button', { name: '回答を送信して見直す' })
+  await expect(approve).toBeDisabled()
+  await expect(send).toBeDisabled()
+  await page.getByRole('radio', { name: '設定を復元' }).check()
+  await page.getByRole('group', { name: /タイマーの時間/ }).getByRole('radio', { name: '自由入力' }).check()
+  await page.getByLabel('回答を入力').fill('   ')
+  await expect(send).toBeDisabled()
+  const answer = page.getByLabel('回答を入力')
+  await answer.fill('45')
+  await page.waitForRequest((request) => new URL(request.url()).pathname === '/verifications/clarification/scenarios')
+  await expect(answer).toBeFocused()
+  await page.keyboard.type('s')
+  await expect(answer).toHaveValue('45s')
+  await answer.fill('45秒')
+  await expectNoHorizontalOverflow(page)
+  await send.click()
+  await expect(page.getByText('回答に基づく見直し')).toBeVisible()
+  await expect(approve).toBeDisabled()
+  await page.getByRole('button', { name: '採用', exact: true }).click()
+  await expect(page.getByRole('heading', { name: '45秒後にタイマーを確認' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '要求の確認' })).toHaveCount(0)
+  await expect(approve).toBeEnabled()
+})
+
 test('schema validation error shows actionable details', async ({ page }) => {
   await page.route('**/verifications', (route) => route.fulfill({
     json: { verification_id: 'verification-error', status: 'accepted' },
@@ -153,6 +216,32 @@ test('generation error shows the provider rejection reason', async ({ page }) =>
   await expect(page.getByText("詳細: Invalid schema: 'oneOf' is not permitted")).toBeVisible()
   await expectNoHorizontalOverflow(page)
 })
+
+for (const restart of [
+  { from: 'awaiting_result_approval', to: 'executing_tests', action: 'restart_from_execution',
+    button: 'テスト実行からやり直す', heading: 'テストを実行しています' },
+  { from: 'error', to: 'generating_testcases', action: 'retry_testcase_generation',
+    button: 'テストケース生成を再試行', heading: 'テストケースを作成しています' },
+]) {
+  test(`${restart.action} transitions to the requested step`, async ({ page }) => {
+    const path = '**/verifications/restart'
+    let status = restart.from
+    await page.route(path, (route) => route.fulfill({ json: {
+      status, progress: { total: 0, completed: 0 }, can_retry_testcase_generation: status === 'error',
+    } }))
+    await page.route(`${path}/artifacts`, (route) => route.fulfill({ json: {
+      result_analyses: [], scenarios: [], testcases: [], execution_log_paths: [],
+    } }))
+    await page.route(`${path}/result-approval`, (route) => {
+      expect(route.request().postDataJSON().action).toBe(restart.action)
+      status = restart.to
+      return route.fulfill({ json: { verification_id: 'restart', status } })
+    })
+    await page.goto(`${url}?verification=restart`)
+    await page.getByRole('button', { name: restart.button }).click()
+    await expect(page.getByRole('heading', { name: restart.heading })).toBeVisible()
+  })
+}
 
 for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844 }]) {
   test(`result tree traces failures through scenarios, cases and steps at ${viewport.width}px`, async ({ page }) => {

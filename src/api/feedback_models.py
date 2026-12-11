@@ -35,6 +35,20 @@ class SupportedFact(BaseModel):
     evidence: list[EvidenceReference] = Field(min_length=1)
 
 
+class ApplicationAssessment(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    verdict: Literal['observed_defect', 'likely_defect', 'as_expected', 'inconclusive']
+    rationale: str = Field(description='要求と境界I/Oを比較した判定理由。不足する観測や時点も記載')
+    environment_check: str = Field(description='環境・ケース・観測方法の影響と、除外できない要因')
+
+
+class ApplicationBehavior(ApplicationAssessment):
+    observed_inputs: list[SupportedFact]
+    observed_outputs: list[SupportedFact]
+    test_side_facts: list[SupportedFact]
+
+
 class FindingDetails(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
@@ -59,6 +73,7 @@ class FeedbackFinding(FindingDetails):
     requirements: list[EvidenceReference] = Field(
         description='requirement_eligible=trueの要求資料だけを引用。シナリオ・ケース・実行ログは不可。なければ空配列',
     )
+    application_behavior: ApplicationBehavior | None = None
 
 
 class FeedbackAnalysis(BaseModel):
@@ -82,11 +97,18 @@ class SelectedFact(BaseModel):
     evidence: list[CitationSelection] = Field(min_length=1)
 
 
+class SelectedApplicationBehavior(ApplicationAssessment):
+    observed_inputs: list[SelectedFact] = Field(description='アプリ境界で実測された入力と変化を時系列に。なければ空配列')
+    observed_outputs: list[SelectedFact] = Field(description='アプリ境界で実測された出力と変化を時系列に。なければ空配列')
+    test_side_facts: list[SelectedFact] = Field(description='実行条件、設定、操作指示や観測方法について引用できる事実')
+
+
 class SelectedFinding(FindingDetails):
     facts: list[SelectedFact] = Field(min_length=1)
     requirements: list[CitationSelection] = Field(
         description='requirement_eligible=trueの抜粋内の候補IDだけを選択。該当する要求がなければ空配列',
     )
+    application_behavior: SelectedApplicationBehavior
 
 
 class SelectedAnalysis(BaseModel):
@@ -119,7 +141,7 @@ class FeedbackReport(BaseModel):
     report_id: str
     generated_at: datetime
     model: str
-    prompt_version: Literal['1', '2', '3'] = '3'
+    prompt_version: Literal['1', '2', '3', '4', '5'] = '5'
     snapshot_sha256: str
     snapshot: ReportSnapshot
     analysis: FeedbackAnalysis

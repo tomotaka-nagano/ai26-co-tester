@@ -62,6 +62,13 @@ class VerificationRepository:
                     connection.execute(
                         f'ALTER TABLE verifications ADD COLUMN {name} {definition}'
                     )
+            revision_columns = {
+                row['name'] for row in connection.execute('PRAGMA table_info(scenario_revisions)')
+            }
+            if 'questions_json' not in revision_columns:
+                connection.execute(
+                    "ALTER TABLE scenario_revisions ADD COLUMN questions_json TEXT NOT NULL DEFAULT '[]'"
+                )
 
     def create(
         self,
@@ -245,7 +252,8 @@ class VerificationRepository:
         return analyses
 
     def create_scenario_revision(
-        self, verification_id: str, scenarios: list[dict[str, Any]]
+        self, verification_id: str, scenarios: list[dict[str, Any]],
+        questions: list[dict[str, Any]] | None = None,
     ) -> int:
         with self._lock, self._connection() as connection:
             revision = self._next_scenario_revision(connection, verification_id)
@@ -255,10 +263,20 @@ class VerificationRepository:
                     verification_id,
                     revision,
                     json.dumps(scenarios, ensure_ascii=False),
+                    json.dumps(questions or [], ensure_ascii=False),
                     datetime.now(UTC).isoformat(),
                 ),
             )
         return revision
+
+    def set_scenario_questions(
+        self, verification_id: str, revision: int, questions: list[dict[str, Any]]
+    ) -> None:
+        with self._lock, self._connection() as connection:
+            connection.execute(
+                'UPDATE scenario_revisions SET questions_json = ? WHERE verification_id = ? AND revision = ?',
+                (json.dumps(questions, ensure_ascii=False), verification_id, revision),
+            )
 
     def latest_scenario_revision(self, verification_id: str) -> dict[str, Any] | None:
         with self._connection() as connection:
@@ -363,6 +381,7 @@ class VerificationRepository:
                     proposal['verification_id'],
                     revision,
                     proposal['scenarios_json'],
+                    '[]',
                     datetime.now(UTC).isoformat(),
                 ),
             )
@@ -409,6 +428,7 @@ class VerificationRepository:
     def _scenario_revision(row: sqlite3.Row) -> dict[str, Any]:
         data = dict(row)
         data['scenarios'] = json.loads(data.pop('scenarios_json'))
+        data['questions'] = json.loads(data.pop('questions_json'))
         return data
 
     @staticmethod
@@ -508,6 +528,7 @@ CREATE TABLE IF NOT EXISTS scenario_revisions (
     verification_id TEXT NOT NULL,
     revision INTEGER NOT NULL,
     scenarios_json TEXT NOT NULL,
+    questions_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     PRIMARY KEY (verification_id, revision),
     FOREIGN KEY (verification_id) REFERENCES verifications(id)
@@ -545,8 +566,8 @@ CREATE TABLE IF NOT EXISTS scenario_proposals (
 
 _INSERT_SCENARIO_REVISION = """
 INSERT INTO scenario_revisions (
-    verification_id, revision, scenarios_json, created_at
-) VALUES (?, ?, ?, ?)
+    verification_id, revision, scenarios_json, questions_json, created_at
+) VALUES (?, ?, ?, ?, ?)
 """
 
 

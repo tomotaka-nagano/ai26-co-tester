@@ -1,12 +1,24 @@
 from __future__ import annotations
+from typing import Annotated, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StringConstraints, model_validator
+
+
+NonBlankText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class RequirementQuestion(BaseModel):
+    kind: Literal['ambiguity', 'contradiction']
+    requirement: NonBlankText = Field(description='対象の要求ID、章節、または該当する記述')
+    question: NonBlankText = Field(description='ユーザーが判断すべき具体的な質問')
+    options: list[NonBlankText] = Field(description='相互に区別できる回答案')
 
 
 class Scenarios(BaseModel):
 
     items: list[Scenario]
+    questions: list[RequirementQuestion] = Field(default_factory=list)
 
 
 class Scenario(BaseModel):
@@ -31,3 +43,4 @@ class ScenarioRefinement(BaseModel):
     reply: str = Field(description='ユーザーへの回答')
     reason: str = Field(description='変更案の理由と影響')
     scenarios: list[Scenario] = Field(description='変更後のシナリオ案')
+    questions: list[RequirementQuestion] = Field(default_factory=list)

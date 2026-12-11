@@ -24,7 +24,7 @@ from src.api.models import (
 )
 from src.api.repository import VerificationRepository
 from src.creators.scenario_creator import ScenarioCreator
-from src.creators.testcase_creator import TestcaseCreator
+from src.creators.testcase_creator import BOUNDARY_OBSERVATION_INSTRUCTIONS, TestcaseCreator
 from src.parsers.requirement_parser import parse_pdf
 from src.schemas.inputs import Requirement
 from src.schemas.environment import EnvironmentContract, load_contract
@@ -76,6 +76,7 @@ AGENT_PROMPT = """\
 - 既存テストと重複するテストは生成しないでください。
 - 追加テストはテスト環境ルールに厳密に準拠した JSON オブジェクトとして返してください。
 - 期待値は要求と環境仕様から具体的な値を設定し、未対応の式を使わないでください。
+{boundary_observation}
 - 各追加ケースのpayload_jsonに、環境仕様に準拠した1ケースのJSONオブジェクト文字列を格納してください。
 - 追加すべき観点がなければ continue_verification=false、testcases=[] としてください。
 
@@ -144,7 +145,7 @@ class GenerationPipeline:
         progress: Callable[[int, int], None] | None = None,
         canceled: Callable[[], bool] | None = None,
     ) -> dict[str, str]:
-        artifacts = self.generate_scenarios(request, work_dir)
+        artifacts = self.generate_scenarios(request, work_dir, review_requirements=False)
         artifacts.update(
             self.generate_testcases(
                 request,
@@ -156,11 +157,13 @@ class GenerationPipeline:
         )
         return artifacts
 
-    def generate_scenarios(self, request: Any, work_dir: Path) -> dict[str, str]:
+    def generate_scenarios(
+        self, request: Any, work_dir: Path, *, review_requirements: bool = True
+    ) -> dict[str, str]:
         work_dir.mkdir(parents=True, exist_ok=True)
         manifest_path = self._snapshot_inputs(request, work_dir)
         requirements = self._load_source_documents(request)
-        scenarios = ScenarioCreator(requirements).create()
+        scenarios = ScenarioCreator(requirements).create(review_requirements=review_requirements)
         scenario_path = work_dir / 'scenarios.json'
         scenario_path.write_text(scenarios.model_dump_json(indent=2), encoding='utf-8')
         judgment_path = self._write_judgments(work_dir, scenarios.model_dump()['items'])
@@ -251,6 +254,7 @@ class GenerationPipeline:
             rules=rules,
             testcases=json.dumps(testcases, ensure_ascii=False, indent=2),
             results=json.dumps(results, ensure_ascii=False, indent=2),
+            boundary_observation=BOUNDARY_OBSERVATION_INSTRUCTIONS,
         )
         response = Client('gpt-6-luna').chat.create(prompt, response_format=AgentDecisionResponse)
         parsed = AgentDecisionResponse.model_validate(response.content)

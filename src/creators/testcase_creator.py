@@ -15,6 +15,19 @@ GENERATION_RETRY_LIMIT = 2
 GENERATION_DEADLINE_SECONDS = 15 * 60
 
 
+BOUNDARY_OBSERVATION_INSTRUCTIONS = """\
+- 不具合をテスト対象側とテスト環境側で切り分けるため、I/F資料で観測できる対象境界の信号を使用してください。
+- 同じテストケース実行の操作前後に、対象が実際に受け取った入力と対象が実際に出した出力を観測する手順を組み込んでください。
+- 要求に沿って観測時点を決め、環境で対応するアサーション・観測機能を使い、信号名・時点・実際値を実行結果に残せるようにしてください。
+- 操作指示・シミュレータの設定値・期待値は対象境界の実測値として扱わないでください。
+- 観測できない信号や未対応の観測点を捏造しないでください。観測可能な側は残し、仕様が許す説明欄に観測の制約を記載してください。
+- 環境が対応する場合は、最初の判定がNGでも切り分けに必要な後続の観測を失わない手順にしてください。"""
+
+_PRESERVE_BOUNDARY_OBSERVATIONS = """\
+- 修正の影響を受けない境界観測を維持してください。修正が必要な観測は、対象境界で実測できるI/F仕様上の方法で置き換えてください。
+- 未対応の信号や観測点を追加せず、操作指示や期待値を対象境界の観測の代わりにしないでください。"""
+
+
 class TestcaseGenerationError(Exception):
     def __init__(
         self, scenario_number: int, cause: Exception, attempts: int, retryable: bool
@@ -49,7 +62,9 @@ CREATE_PROMPT = """\
 - テストケースはインターフェース資料に記載された構造・フィールド・値の仕様に厳密に準拠してください。
 - 環境の仕様に従った具体的な値と型を設定してください。
 - 境界値や異常系も viewpoints に含まれている場合は適切にテストケース化してください。
+{boundary_observation}
 - itemsの各要素はname、payload_json、追跡用IDを持ち、payload_jsonに環境固有の1ケースをJSON文字列で格納してください。
+- 各payload_jsonは単一のJSONオブジェクトだけを含めてください。複数ケースはitemsの別々の要素に分けてください。
 - payload_jsonに追跡用メタデータを混入させず、配列要素の型やnullを仕様どおり保持してください。
 - JSON 以外のテキストは出力しないでください。
 
@@ -73,6 +88,7 @@ DESCRIBE_PROMPT = """\
   - 前提条件 (初期状態の内容を自然言語で記述、具体的な数値を含む)
   - 操作手順 (各ステップの操作を自然言語で記述、タイミング・具体的な値を含む)
   - 期待結果 (検証内容を自然言語で記述、定量的な判断基準を含む)
+- ケースに記載された境界観測の信号・時点と、観測できない箇所を区別して示してください。記載がなければ補わないでください。
 - 定量的な操作・判断基準 (温度、水量、時間、on/off 等) は省略せず明記してください。
 - 出力は Markdown テキストのみとし、コードブロックで囲まないでください。
 
@@ -96,6 +112,7 @@ REPAIR_PROMPT = """\
 - 原因分析で影響対象とされていないケースは変更しないでください。
 - インターフェース資料に記載された構造、フィールド、値に厳密に準拠してください。
 - 製品不具合を隠すために期待値を実行結果へ合わせてはなりません。
+{preserve_boundary_observations}
 
 # 現在のテストケース
 {testcases}
@@ -117,6 +134,7 @@ MCPスキーマ検証エラーに基づき、不正な項目だけを修正し�
 - エラーに関係しないテストケースの内容は変更しないでください。
 - JSONパス、受信値、エラーメッセージをすべて考慮してください。
 - インターフェース資料の構造、フィールド、値に厳密に準拠してください。
+{preserve_boundary_observations}
 
 # 現在のテストケース
 {testcases}
@@ -162,20 +180,20 @@ class TestcaseCreator:
             prompt = CREATE_PROMPT.format(
                 scenario=json.dumps(item, ensure_ascii=False, indent=2),
                 api_doc=self._api_doc,
+                boundary_observation=BOUNDARY_OBSERVATION_INSTRUCTIONS,
             )
 
-            response = self._generate_scenario(
+            testcases = self._generate_scenario(
                 client, prompt, canceled, deadline, i
             )
-            generated = GeneratedCases.model_validate(response.content)
             result = [
                 {
-                    **testcase.to_testcase(),
+                    **testcase,
                     'testcase_id': str(uuid4()),
                     'scenario_id': scenario.scenario_id,
-                    'viewpoint_ids': testcase.viewpoint_ids or scenario.viewpoint_ids,
+                    'viewpoint_ids': testcase['viewpoint_ids'] or scenario.viewpoint_ids,
                 }
-                for testcase in generated.items
+                for testcase in testcases
             ]
             all_groups.append(result)
             self._write_checkpoint(checkpoint_path, all_groups, i, len(scenarios))
@@ -197,11 +215,12 @@ class TestcaseCreator:
         return client
 
     @staticmethod
-    def _generate_scenario(client, prompt, canceled, deadline, scenario_number):
+    def _generate_scenario(client, prompt, canceled, deadline, scenario_number) -> list[dict]:
         for attempt in range(GENERATION_RETRY_LIMIT + 1):
             TestcaseCreator._check_generation(canceled, deadline)
             try:
-                return client.chat.create(prompt, response_format=GeneratedCases)
+                response = client.chat.create(prompt, response_format=GeneratedCases)
+                return GeneratedCases.model_validate(response.content).to_testcases()
             except Exception as error:
                 retryable = TestcaseCreator._is_retryable(error)
                 if not retryable or attempt == GENERATION_RETRY_LIMIT:
@@ -215,7 +234,7 @@ class TestcaseCreator:
         if status_code is not None:
             return status_code == 429 or status_code >= 500
         return isinstance(
-            error, (TimeoutError, ConnectionError, APITimeoutError, APIConnectionError)
+            error, (TimeoutError, ConnectionError, APITimeoutError, APIConnectionError, json.JSONDecodeError)
         )
 
     @staticmethod
@@ -271,6 +290,7 @@ class TestcaseCreator:
             testcases=json.dumps(testcases, ensure_ascii=False, indent=2),
             analysis=json.dumps(analysis, ensure_ascii=False, indent=2),
             api_doc=self._api_doc,
+            preserve_boundary_observations=_PRESERVE_BOUNDARY_OBSERVATIONS,
         )
         response = Client('gpt-6-luna').chat.create(
             prompt, response_format=GeneratedCases
@@ -285,6 +305,7 @@ class TestcaseCreator:
             testcases=json.dumps(testcases, ensure_ascii=False, indent=2),
             errors=json.dumps(errors, ensure_ascii=False, indent=2),
             api_doc=self._api_doc,
+            preserve_boundary_observations=_PRESERVE_BOUNDARY_OBSERVATIONS,
         )
         response = Client('gpt-6-luna').chat.create(
             prompt, response_format=GeneratedCases

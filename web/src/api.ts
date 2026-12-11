@@ -34,6 +34,7 @@ export interface VerificationState {
     retryable: boolean
     details?: TestcaseValidationIssue[] | Record<string, unknown>
   }
+  can_retry_testcase_generation?: boolean
 }
 
 export interface TestcaseValidationIssue {
@@ -65,10 +66,19 @@ export interface ScenarioProposal {
   changes: ScenarioChange[]
 }
 
+export interface ScenarioQuestion {
+  question_id: string
+  kind: 'ambiguity' | 'contradiction'
+  requirement: string
+  question: string
+  options: string[]
+}
+
 export interface ScenarioReview {
   verification_id: string
   revision: number
   scenarios: Scenario[]
+  questions: ScenarioQuestion[]
   messages: Array<{ role: string; content: string; created_at: string }>
   proposals: ScenarioProposal[]
 }
@@ -188,10 +198,10 @@ export const api = {
   scenarios(id: string) {
     return request<ScenarioReview>(`/verifications/${id}/scenarios`)
   },
-  refine(id: string, message: string, baseRevision: number) {
-    return request<ScenarioProposal>(`/verifications/${id}/scenarios/messages`, {
+  refine(id: string, input: { message: string } | { answers: Record<string, string> }, baseRevision: number) {
+    return request<ScenarioProposal | ScenarioReview>(`/verifications/${id}/scenarios/messages`, {
       method: 'POST',
-      body: JSON.stringify({ message, base_revision: baseRevision }),
+      body: JSON.stringify({ ...input, base_revision: baseRevision }),
     })
   },
   proposal(id: string, proposalId: string, action: 'accept' | 'reject') {

@@ -18,13 +18,25 @@ from openai import RateLimitError
 
 from src.api.app import create_app
 from src.api.feedback_models import (
-    FeedbackAnalysis, FeedbackFinding, FeedbackReport, ReportSnapshot, SelectedAnalysis, SelectedFinding,
+    FeedbackAnalysis, FeedbackFinding, FeedbackReport, ReportSnapshot, SelectedAnalysis, SelectedApplicationBehavior,
+    SelectedFinding,
 )
 from src.api.feedback_repository import FeedbackRepository
 from src.api.feedback_reports import analyze_snapshot
 from src.api.models import VerificationCreate
 from src.api.repository import VerificationRepository
 from src.api.service import VerificationService
+
+
+def inconclusive_behavior():
+    return SelectedApplicationBehavior(
+        verdict='inconclusive', rationale='アプリケーション境界の入出力が未確認', environment_check='切り分けには追加計測が必要',
+        observed_inputs=[], observed_outputs=[], test_side_facts=[],
+    )
+
+
+def report_client():
+    return patch('src.api.feedback_reports.Client', return_value=Mock(context_window=24000, max_output_tokens=8000))
 
 
 class FeedbackReportTest(unittest.TestCase):
@@ -159,10 +171,11 @@ class FeedbackReportTest(unittest.TestCase):
                     'citation_id': candidate['citation_id'],
                 }]}], requirements=[], reproduction=[], expected='Unknown', actual='Recorded',
                 hypotheses=[], missing_information=[], recommendations=[], retest=[],
+                application_behavior=inconclusive_behavior(),
             )
             return SimpleNamespace(content=SelectedAnalysis(summary='Counts', findings=[finding], unverified=[]))
 
-        with patch('src.api.feedback_reports.Client') as client:
+        with report_client() as client:
             client.return_value.chat.create.side_effect = respond
             report_id = self._start()
             self.assertEqual('completed', self._wait(report_id)['status'])
@@ -171,8 +184,73 @@ class FeedbackReportTest(unittest.TestCase):
         self.assertEqual('/result/counts/failed', reference['pointer'])
         self.assertEqual('1', reference['quote'])
         self.assertNotIn('citation_id', reference)
-        self.assertEqual('3', report['prompt_version'])
+        self.assertEqual('5', report['prompt_version'])
+        self.assertEqual('inconclusive', report['analysis']['findings'][0]['application_behavior']['verdict'])
         self.assertEqual(200, self.client.get(f'{self.base}/{report_id}/download?format=markdown').status_code)
+
+    def test_application_behavior_rejects_expected_as_input_and_reports_observed_changes(self):
+        self.reports.analyze = None
+        log = self.job / 'execution-log-round-1.json'
+        log.write_text(json.dumps([{'result': {'scenarios': [{
+            'testcase_id': 'case-1', 'status': 'failed', 'steps': [
+                {'triggered_at': 0, 'assertions': [
+                    {'field': 'setpoint_input', 'expected': 95, 'actual': 95, 'passed': True},
+                    {'field': 'setpoint_output', 'expected': 95, 'actual': 95, 'passed': True},
+                ]},
+                {'triggered_at': 2, 'assertions': [
+                    {'field': 'setpoint_input', 'expected': 98, 'actual': 98, 'passed': True},
+                    {'field': 'setpoint_output', 'expected': 98, 'actual': 90, 'passed': False},
+                ]},
+            ],
+        }]}}]), encoding='utf-8')
+
+        def respond(prompt, response_format):
+            payload = json.loads(prompt.split('# 固定記録の抜粋\n', 1)[1])
+            case = next(item['value'] for item in payload['records']
+                        if item['pointer'] == '/0/result/scenarios/0')
+            before, after = [step['assertions'] for step in case['steps']]
+            requirement = next(item['value'] for item in payload['context'] if item['kind'] == 'requirement_spec')
+            definition = next(item['value'] for item in payload['records'] if item['kind'] == 'testcases')
+            input_before, input_after = [part[0]['citation_id'] for part in (before, after)]
+            output_before, output_after = [part[1]['citation_id'] for part in (before, after)]
+            expected_id = definition['payload']['expected']['citation_id']
+            first_input_id = expected_id if client.return_value.chat.create.call_count == 1 else input_before
+            stimulus = {'text': '入力95→98', 'evidence': [
+                {'citation_id': first_input_id}, {'citation_id': input_after},
+            ]}
+            output = {'text': '出力95→90', 'evidence': [
+                {'citation_id': output_before}, {'citation_id': output_after},
+            ]}
+            finding = SelectedFinding(
+                title='目標温度の不一致', category='product', audiences=['product'], priority='high',
+                priority_reason='要求動作を満たさない', resolution='needs_confirmation', confidence=0.8,
+                facts=[output], requirements=[{'citation_id': requirement['citation_id']}],
+                reproduction=[], expected='98度', actual='90度', hypotheses=[],
+                missing_information=[], recommendations=[], retest=[],
+                application_behavior=SelectedApplicationBehavior(
+                    verdict='likely_defect', rationale='入力は98度に変化したが出力は90度だった',
+                    environment_check='テスト側の取得経路は追加確認が必要',
+                    observed_inputs=[stimulus], observed_outputs=[output],
+                    test_side_facts=[{'text': 'ケースの設定上の期待値は98', 'evidence': [{'citation_id': expected_id}]}],
+                ),
+            )
+            return SimpleNamespace(content=SelectedAnalysis(summary='Checked', findings=[finding], unverified=[]))
+
+        with report_client() as client:
+            client.return_value.chat.create.side_effect = respond
+            report_id = self._start()
+            self.assertEqual('completed', self._wait(report_id)['status'])
+            self.assertEqual(2, client.return_value.chat.create.call_count)
+        behavior = self._json(report_id)['analysis']['findings'][0]['application_behavior']
+        self.assertEqual('likely_defect', behavior['verdict'])
+        self.assertEqual('入力95→98', behavior['observed_inputs'][0]['text'])
+        reference = behavior['observed_outputs'][0]['evidence'][-1]
+        self.assertEqual('/0/result/scenarios/0/steps/1/assertions/1', reference['pointer'])
+        self.assertEqual(90, json.loads(reference['quote'])['actual'])
+        self.assertEqual('/0/payload/expected', behavior['test_side_facts'][0]['evidence'][0]['pointer'])
+        markdown = self.client.get(f'{self.base}/{report_id}/download?format=markdown').text
+        for expected in ['アプリケーション側の不具合の可能性が高い', '入力95→98', '出力95→90', 'テスト側の取得経路']:
+            self.assertIn(expected, markdown)
 
     def test_invalid_references_fail_explicitly(self):
         for mutation in ['id', 'pointer', 'quote', 'requirement_kind']:
@@ -204,10 +282,10 @@ class FeedbackReportTest(unittest.TestCase):
             resolution='needs_confirmation', confidence=0,
             facts=[{'text': 'Invalid', 'evidence': [{'citation_id': 'not-in-input'}]}], requirements=[],
             reproduction=[], expected='Unknown', actual='Unknown', hypotheses=[], missing_information=[],
-            recommendations=[], retest=[],
+            recommendations=[], retest=[], application_behavior=inconclusive_behavior(),
         )
         response = SelectedAnalysis(summary='Invalid', findings=[finding], unverified=[])
-        with patch('src.api.feedback_reports.Client') as client:
+        with report_client() as client:
             client.return_value.chat.create.return_value = SimpleNamespace(content=response)
             report_id = self._start()
             state = self._wait(report_id)
@@ -222,7 +300,7 @@ class FeedbackReportTest(unittest.TestCase):
         report_id = self._start()
         self.assertEqual('completed', self._wait(report_id)['status'])
         data = self._json(report_id)
-        for version in ['1', '2', '3']:
+        for version in ['1', '2', '3', '4']:
             with self.subTest(version=version):
                 report = FeedbackReport.model_validate({**data, 'prompt_version': version})
                 self.assertEqual(version, report.prompt_version)
@@ -242,6 +320,7 @@ class FeedbackReportTest(unittest.TestCase):
             requirement = next(item for item in records if item['kind'] == 'requirement_spec')
             requirement_id = requirement['value']['citation_id']
             data = finding.model_dump()
+            data['application_behavior'] = inconclusive_behavior().model_dump()
             data['facts'][0]['evidence'] = [{'citation_id': fact_id}]
             data['requirements'] = [{'citation_id': requirement_id}]
             if client.return_value.chat.create.call_count == 1:
@@ -249,7 +328,7 @@ class FeedbackReportTest(unittest.TestCase):
             selected = SelectedFinding.model_validate(data)
             return SimpleNamespace(content=SelectedAnalysis(summary='Checked', findings=[selected], unverified=[]))
 
-        with patch('src.api.feedback_reports.Client') as client:
+        with report_client() as client:
             client.return_value.chat.create.side_effect = respond
             report_id = self._start()
             self.assertEqual('completed', self._wait(report_id)['status'])
@@ -280,11 +359,11 @@ class FeedbackReportTest(unittest.TestCase):
                 resolution='needs_confirmation', confidence=0,
                 facts=[{'text': 'Recorded reason', 'evidence': [{'citation_id': identifier}]}], requirements=[],
                 reproduction=[], expected='Unknown', actual='Recorded', hypotheses=[], missing_information=[],
-                recommendations=[], retest=[],
+                recommendations=[], retest=[], application_behavior=inconclusive_behavior(),
             )
             return SimpleNamespace(content=SelectedAnalysis(summary='Decision', findings=[finding], unverified=[]))
 
-        with patch('src.api.feedback_reports.Client') as client:
+        with report_client() as client:
             client.return_value.chat.create.side_effect = respond
             report_id = self._start()
             self.assertEqual('completed', self._wait(report_id)['status'])
@@ -552,7 +631,7 @@ class FeedbackReportTest(unittest.TestCase):
     def test_default_analyzer_uses_structured_response_and_fixed_requirements(self):
         response = {'summary': '全件成功を保証しない', 'findings': [], 'unverified': ['追加確認が必要']}
         self.reports.analyze = analyze_snapshot
-        with patch('src.api.feedback_reports.Client') as client:
+        with report_client() as client:
             client.return_value.chat.create.return_value.content = response
             report_id = self._start()
             self.assertEqual('completed', self._wait(report_id)['status'])
@@ -563,6 +642,23 @@ class FeedbackReportTest(unittest.TestCase):
         self.assertEqual(response['summary'], analysis['summary'])
         self.assertEqual(response['findings'], analysis['findings'])
         self.assertIn('追加確認が必要', analysis['unverified'])
+
+    def test_all_passed_report_keeps_evidence_without_calling_ai(self):
+        log = self.job / 'execution-log-round-1.json'
+        log.write_text('[{"testcase_id":"case-1","status":"passed","actual":98}]', encoding='utf-8')
+        self.repository.update('job-1', result_json={'verdict': 'Pass', 'counts': {'passed': 1}})
+        with closing(sqlite3.connect(self.repository.database_path)) as connection, connection:
+            connection.execute("UPDATE execution_rounds SET verdict = 'Pass', counts_json = ?", ('{"passed":1}',))
+        self.reports.analyze = None
+        with report_client() as client:
+            report_id = self._start()
+            self.assertEqual('completed', self._wait(report_id)['status'])
+            client.return_value.chat.create.assert_not_called()
+        report = self._json(report_id)
+        self.assertEqual([], report['analysis']['findings'])
+        self.assertIn('AIによる個別分析は実施していません', report['analysis']['summary'])
+        self.assertTrue(any(item['kind'] == 'execution' and '"actual":98' in item['content']
+                            for item in report['snapshot']['evidence']))
 
     def test_rate_limit_wait_is_persisted_and_report_recovers(self):
         entered, release = threading.Event(), threading.Event()
@@ -576,7 +672,7 @@ class FeedbackReportTest(unittest.TestCase):
             entered.set()
             release.wait(5)
 
-        with patch('src.api.feedback_reports.Client') as client, patch('src.api.feedback_reports.time.sleep', wait):
+        with report_client() as client, patch('src.api.feedback_reports.time.sleep', wait):
             client.return_value.chat.create.side_effect = [error, SimpleNamespace(content=analysis.model_dump())]
             report_id = self._start()
             self.assertTrue(entered.wait(3))

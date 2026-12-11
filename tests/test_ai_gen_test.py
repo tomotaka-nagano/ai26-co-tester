@@ -97,6 +97,9 @@ class TestcaseContractTest(unittest.TestCase):
         self.assertTrue(decision.continue_verification)
         trigger = executable_testcase(decision.testcases[0])['steps'][0]['trigger']
         self.assertEqual({'type': 'time', 'seconds': 0}, trigger)
+        prompt = client_class.return_value.chat.create.call_args.args[0]
+        self.assertIn('対象が実際に受け取った入力', prompt)
+        self.assertIn('対象が実際に出した出力', prompt)
         self.assertIs(
             client_class.return_value.chat.create.call_args.kwargs['response_format'],
             AgentDecisionResponse,

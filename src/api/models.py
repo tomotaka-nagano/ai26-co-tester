@@ -7,6 +7,7 @@ from typing import Any
 from pydantic import BaseModel, Field, HttpUrl, model_validator
 
 from src.schemas.environment import GeneratedCase
+from src.schemas.scenario import NonBlankText, RequirementQuestion
 
 
 class VerificationStatus(StrEnum):
@@ -109,8 +110,19 @@ class ScenarioProposalStatus(StrEnum):
 
 
 class ScenarioRefineRequest(BaseModel):
-    message: str = Field(min_length=1)
+    message: NonBlankText | None = None
     base_revision: int = Field(ge=1)
+    answers: dict[str, NonBlankText] = Field(default_factory=dict)
+
+    @model_validator(mode='after')
+    def require_message_or_answers(self) -> ScenarioRefineRequest:
+        if bool(self.message) == bool(self.answers):
+            raise ValueError('メッセージまたは確認項目への回答のどちらかを入力してください')
+        return self
+
+
+class ScenarioQuestion(RequirementQuestion):
+    question_id: str
 
 
 class ScenarioMessage(BaseModel):
@@ -141,6 +153,7 @@ class ScenarioReview(BaseModel):
     verification_id: str
     revision: int
     scenarios: list[dict[str, Any]]
+    questions: list[ScenarioQuestion] = Field(default_factory=list)
     messages: list[ScenarioMessage] = Field(default_factory=list)
     proposals: list[ScenarioProposal] = Field(default_factory=list)
 
@@ -167,6 +180,7 @@ class VerificationState(VerificationAccepted):
     agent_round: int = 0
     max_rounds: int = 1
     repair_count: int = 0
+    can_retry_testcase_generation: bool = False
     error: str | None = None
     error_details: VerificationErrorDetail | None = None
     created_at: datetime
@@ -235,6 +249,8 @@ class VerificationResult(BaseModel):
 
 class ResultApprovalAction(StrEnum):
     RESTART_FROM_SCENARIOS = 'restart_from_scenarios'
+    RESTART_FROM_EXECUTION = 'restart_from_execution'
+    RETRY_TESTCASE_GENERATION = 'retry_testcase_generation'
     COMPLETE_NG = 'complete_ng'
     COMPLETE_OK = 'complete_ok'
 

@@ -16,6 +16,7 @@ import {
 import { api, type ArtifactBundle, type ScenarioProposal, type ScenarioReview, type TestcaseValidationIssue, type VerificationState } from './api'
 import ResultTree from './components/ResultTree.vue'
 import FeedbackReports from './components/FeedbackReports.vue'
+import ScenarioQuestions from './components/ScenarioQuestions.vue'
 
 const verificationId = ref('')
 const state = ref<VerificationState>()
@@ -26,6 +27,8 @@ const error = ref('')
 const message = ref('')
 const approvalReason = ref('')
 let pollTimer: number | undefined
+let pollInFlight = false
+let refreshVersion = 0
 let nextRequirementId = 2
 
 const form = ref({
@@ -46,7 +49,7 @@ const steps = [
 const currentStep = computed(() => {
   const status = state.value?.status
   if (!status || ['accepted', 'generating_scenarios', 'reviewing_scenarios'].includes(status)) return 1
-  if (['generating_testcases', 'validating_testcases', 'repairing_generated_testcases', 'awaiting_approval'].includes(status)) return 2
+  if (state.value?.can_retry_testcase_generation || ['generating_testcases', 'validating_testcases', 'repairing_generated_testcases', 'awaiting_approval'].includes(status)) return 2
   if (['uploading_product', 'executing_tests', 'analyzing_results', 'repairing_testcases'].includes(status)) return 3
   return 4
 })
@@ -104,17 +107,27 @@ const errorReason = computed(() => {
 })
 
 const pendingProposals = computed(() => review.value?.proposals.filter((item) => item.status === 'pending') ?? [])
+const questions = computed(() => review.value?.questions ?? [])
 const terminal = computed(() => state.value?.status.startsWith('completed'))
 
-async function run(action: () => Promise<void>) {
-  busy.value = true
+async function run(action: (isCurrent: () => boolean) => Promise<void>, background = false) {
+  if (busy.value || (background && pollInFlight)) return
+  if (background) {
+    pollInFlight = true
+  } else {
+    busy.value = true
+    refreshVersion++
+  }
+  const version = refreshVersion
+  const isCurrent = () => !background || version === refreshVersion
   error.value = ''
   try {
-    await action()
+    await action(isCurrent)
   } catch (reason) {
-    error.value = reason instanceof Error ? reason.message : String(reason)
+    if (isCurrent()) error.value = reason instanceof Error ? reason.message : String(reason)
   } finally {
-    busy.value = false
+    if (background) pollInFlight = false
+    else busy.value = false
   }
 }
 
@@ -147,34 +160,54 @@ async function createVerification() {
   })
 }
 
-async function refresh() {
-  if (!verificationId.value) return
-  state.value = await api.state(verificationId.value)
-  if (state.value.status === 'reviewing_scenarios') review.value = await api.scenarios(verificationId.value)
-  if (['awaiting_result_approval', 'completed', 'completed_ok', 'completed_ng'].includes(state.value.status)) {
-    artifacts.value = await api.artifacts(verificationId.value)
+async function refresh(isCurrent = () => true) {
+  const id = verificationId.value
+  if (!id) return
+  const nextState = await api.state(id)
+  if (!isCurrent()) return
+  state.value = nextState
+  if (nextState.status === 'reviewing_scenarios') {
+    const nextReview = await api.scenarios(id)
+    if (!isCurrent()) return
+    review.value = nextReview
   }
-  if (terminal.value || state.value.status === 'error') stopPolling()
+  if (['awaiting_result_approval', 'completed', 'completed_ok', 'completed_ng'].includes(nextState.status)) {
+    const nextArtifacts = await api.artifacts(id)
+    if (!isCurrent()) return
+    artifacts.value = nextArtifacts
+  }
+  if (terminal.value || nextState.status === 'error') stopPolling()
 }
 
 function startPolling() {
   stopPolling()
-  pollTimer = window.setInterval(() => run(refresh), 1500)
+  pollTimer = window.setInterval(() => run(refresh, true), 1500)
 }
 
 function stopPolling() {
+  refreshVersion++
   if (pollTimer) window.clearInterval(pollTimer)
   pollTimer = undefined
 }
 
 async function sendMessage() {
   const content = message.value.trim()
-  if (!content || !review.value) return
+  if (!content) return
+  await refineScenarios({ message: content })
+}
+
+async function refineScenarios(input: { message: string } | { answers: Record<string, string> }) {
+  const revision = review.value?.revision
+  if (!revision) return
   await run(async () => {
-    await api.refine(verificationId.value, content, review.value!.revision)
-    message.value = ''
-    review.value = await api.scenarios(verificationId.value)
+    const response = await api.refine(verificationId.value, input, revision)
+    review.value = 'questions' in response ? response : await api.scenarios(verificationId.value)
+    if ('message' in input) message.value = ''
   })
+}
+
+function submitAnswers(answers: Record<string, string>) {
+  return refineScenarios({ answers })
 }
 
 async function decideProposal(proposal: ScenarioProposal, action: 'accept' | 'reject') {
@@ -197,8 +230,8 @@ async function approveResult(action: string) {
   await run(async () => {
     await api.approveResult(verificationId.value, action, approvalReason.value)
     approvalReason.value = ''
+    if (['restart_from_scenarios', 'restart_from_execution', 'retry_testcase_generation'].includes(action)) startPolling()
     await refresh()
-    if (action === 'restart_from_scenarios') startPolling()
   })
 }
 
@@ -300,21 +333,27 @@ onUnmounted(stopPolling)
               <span class="number">{{ String(index + 1).padStart(2, '0') }}</span>
               <div><h3>{{ scenario.summary }}</h3><ul><li v-for="viewpoint in scenario.viewpoints" :key="viewpoint">{{ viewpoint }}</li></ul></div>
             </article>
-            <button class="primary approve" :disabled="busy || pendingProposals.length > 0" @click="approveScenarios"><CheckCircle2 :size="18" />シナリオを確定</button>
+            <p v-if="questions.length > 0" class="question-source">要求の確認項目が解決するまで確定できません。</p>
+            <button class="primary approve" :disabled="busy || questions.length > 0 || pendingProposals.length > 0" @click="approveScenarios"><CheckCircle2 :size="18" />シナリオを確定</button>
           </div>
 
           <div class="conversation-pane">
             <div class="pane-heading"><div><span class="eyebrow">COLLABORATION</span><h2>AIレビュー</h2></div></div>
             <div class="messages">
-              <div v-if="review.messages.length === 0" class="empty-message">修正したい観点を入力してください。</div>
+              <div v-if="review.messages.length === 0 && questions.length === 0" class="empty-message">修正したい観点を入力してください。</div>
               <div v-for="item in review.messages" :key="item.created_at" class="message" :class="item.role">{{ item.content }}</div>
             </div>
             <article v-for="proposal in pendingProposals" :key="proposal.proposal_id" class="proposal">
               <strong>変更提案</strong><p>{{ proposal.reason }}</p>
               <div v-for="change in proposal.changes" :key="change.index" class="change"><span :class="change.operation">{{ change.operation }}</span><b>#{{ change.index + 1 }}</b>{{ change.after?.summary ?? change.before?.summary }}</div>
-              <div class="proposal-actions"><button title="提案を却下" @click="decideProposal(proposal, 'reject')"><X :size="17" />却下</button><button class="accept" title="提案を採用" @click="decideProposal(proposal, 'accept')"><Check :size="17" />採用</button></div>
+              <p v-if="proposal.changes.length === 0">シナリオ本文の変更はありません。</p>
+              <p v-if="questions.length > 0">提案を採用すると、確認項目への回答が反映されます。</p>
+              <div class="proposal-actions"><button title="提案を却下" :disabled="busy" @click="decideProposal(proposal, 'reject')"><X :size="17" />却下</button><button class="accept" title="提案を採用" :disabled="busy" @click="decideProposal(proposal, 'accept')"><Check :size="17" />採用</button></div>
             </article>
-            <form class="composer" @submit.prevent="sendMessage"><textarea v-model="message" placeholder="例: 異常系の観点を追加してください" rows="3"></textarea><button class="icon-button send" title="メッセージを送信" :disabled="busy"><Send :size="18" /></button></form>
+            <ScenarioQuestions v-if="questions.length > 0" v-show="pendingProposals.length === 0"
+              :key="questions.map((item) => item.question_id).join(':')"
+              :questions="questions" :disabled="busy || pendingProposals.length > 0" @submit="submitAnswers" />
+            <form v-else class="composer" @submit.prevent="sendMessage"><textarea v-model="message" placeholder="例: 異常系の観点を追加してください" rows="3"></textarea><button class="icon-button send" title="メッセージを送信" :disabled="busy"><Send :size="18" /></button></form>
           </div>
         </section>
 
@@ -347,7 +386,12 @@ onUnmounted(stopPolling)
           </div>
           <template v-if="!terminal">
             <label class="reason">判断理由<textarea v-model="approvalReason" rows="3" placeholder="実行判定と異なる判断をする場合は必須です"></textarea></label>
-            <div class="decision-row"><button @click="approveResult('restart_from_scenarios')"><RefreshCw :size="18" />シナリオからやり直す</button><button class="danger" @click="approveResult('complete_ng')"><X :size="18" />NGで完了</button><button class="primary" @click="approveResult('complete_ok')"><Check :size="18" />OKで完了</button></div>
+            <div class="decision-row">
+              <button :disabled="busy" @click="approveResult('restart_from_scenarios')"><RefreshCw :size="18" />シナリオからやり直す</button>
+              <button :disabled="busy" @click="approveResult('restart_from_execution')"><RefreshCw :size="18" />テスト実行からやり直す</button>
+              <button class="danger" :disabled="busy" @click="approveResult('complete_ng')"><X :size="18" />NGで完了</button>
+              <button class="primary" :disabled="busy" @click="approveResult('complete_ok')"><Check :size="18" />OKで完了</button>
+            </div>
           </template>
           <button v-else class="secondary" @click="resetVerification">新しい検証を開始</button>
         </section>
@@ -369,6 +413,9 @@ onUnmounted(stopPolling)
           </div>
           <p v-if="errorReason" class="error-fallback">詳細: {{ errorReason }}</p>
           <p v-else-if="!validationIssues.length" class="error-fallback">{{ state.error }}</p>
+          <div v-if="state.can_retry_testcase_generation" class="decision-row">
+            <button :disabled="busy" @click="approveResult('retry_testcase_generation')"><RefreshCw :size="18" />テストケース生成を再試行</button>
+          </div>
         </section>
 
         <section v-else class="running-panel">

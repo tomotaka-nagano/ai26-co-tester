@@ -1,10 +1,18 @@
 import json
 
-from src.api.feedback_models import EvidenceReference, FeedbackFinding, FeedbackReport
+from src.api.feedback_models import ApplicationBehavior, EvidenceReference, FeedbackFinding, FeedbackReport, SupportedFact
+
+
+_APPLICATION_VERDICTS = {
+    'observed_defect': 'アプリケーションの振る舞いに不具合を観測',
+    'likely_defect': 'アプリケーション側の不具合の可能性が高い',
+    'as_expected': '観測範囲では要求どおり',
+    'inconclusive': '判定保留',
+}
 
 
 def render_markdown(report: FeedbackReport) -> str:
-    lines = ['# 検証フィードバックレポート', '', *_overview(report), '## AI分析の要約', '', report.analysis.summary, '']
+    lines = ['# 検証フィードバックレポート', '', *_overview(report), '## 分析の要約', '', report.analysis.summary, '']
     for audience, title in [('product', 'テスト対象ソフトウェアへのフィードバック'), ('environment', 'テスト環境へのフィードバック')]:
         findings = [(index, finding) for index, finding in enumerate(report.analysis.findings, 1)
                     if audience in finding.audiences and finding.category not in {'requirement', 'unknown'}]
@@ -56,10 +64,9 @@ def _finding(index: int, finding: FeedbackFinding) -> list[str]:
         f'- 分類: {finding.category} / 提出先: {", ".join(finding.audiences)}',
         f'- 優先度: {finding.priority} — {finding.priority_reason}',
         f'- 状態: {finding.resolution} / 原因仮説の信頼度: {finding.confidence:.0%}', '',
-        '**観測事実と証拠**', '',
+        *_application_behavior(finding.application_behavior),
+        '**観測事実と証拠**', '', *_cited_facts(finding.facts),
     ]
-    for fact in finding.facts:
-        lines.extend([f'- {fact.text}', *[f'  - {_reference(ref)}' for ref in fact.evidence]])
     lines.extend(['', '**関連する要求**', '', *(_reference(ref) for ref in finding.requirements)])
     if not finding.requirements:
         lines.append('要求との対応付けは未確認。')
@@ -70,6 +77,24 @@ def _finding(index: int, finding: FeedbackFinding) -> list[str]:
             '**不足情報・確認事項**', '', *_bullets(finding.missing_information),
             '**修正・調査の提案**', '', *_bullets(finding.recommendations),
             '**再検証条件・回帰テスト**', '', *_bullets(finding.retest)]
+
+
+def _application_behavior(behavior: ApplicationBehavior | None) -> list[str]:
+    if behavior is None:
+        return []
+    return [
+        '**アプリケーション境界の入出力と切り分け**', '',
+        f'- アプリケーション側の判定: {_APPLICATION_VERDICTS[behavior.verdict]}',
+        f'- 判定理由: {behavior.rationale}', '',
+        '観測された入力:', '', *(_cited_facts(behavior.observed_inputs) or ['- 記録なし／未確認']), '',
+        '観測された出力:', '', *(_cited_facts(behavior.observed_outputs) or ['- 記録なし／未確認']), '',
+        f'テスト環境・ケース側の切り分け: {behavior.environment_check}',
+        *(_cited_facts(behavior.test_side_facts) or ['- 引用できるテスト側の事実なし']), '',
+    ]
+
+
+def _cited_facts(facts: list[SupportedFact]) -> list[str]:
+    return [line for fact in facts for line in [f'- {fact.text}', *(f'  - {_reference(ref)}' for ref in fact.evidence)]]
 
 
 def _reference(reference: EvidenceReference) -> str:

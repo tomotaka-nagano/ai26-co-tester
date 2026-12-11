@@ -172,11 +172,11 @@ def _register_routes(api: FastAPI) -> None:
 
     @api.post(
         '/verifications/{verification_id}/scenarios/messages',
-        response_model=ScenarioProposal,
+        response_model=ScenarioProposal | ScenarioReview,
     )
     def refine_scenarios(
         verification_id: str, request: ScenarioRefineRequest
-    ) -> ScenarioProposal:
+    ) -> ScenarioProposal | ScenarioReview:
         return _call(_service(api).refine_scenarios, verification_id, request)
 
     @api.post(

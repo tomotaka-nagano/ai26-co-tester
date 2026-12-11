@@ -15,6 +15,7 @@ CREATE_PROMPT = """\
 - 要求に関連しない観点は無理に適用しないでください。
 - 重複するシナリオは統合してください。
 - 現在デバッグ用のため、シナリオの生成は最大3件までとしてください。
+{review_instruction}
 
 # 要求リスト
 {requirements}
@@ -26,6 +27,14 @@ CREATE_PROMPT = """\
 """
 
 
+QUESTION_INSTRUCTION = """\
+- テストの条件・操作・期待結果を変える要求の曖昧さ (ambiguity) や矛盾 (contradiction) は、推測で決めずquestionsに列挙してください。
+- 1項目につき、対象の要求IDや該当する記述、具体的な質問、選べる回答案を記述してください。
+  根拠のない値を回答案として作らず、妥当な回答案がなければ空リストとしてください。
+- 確認が必要な項目がなければquestionsは空にしてください。
+"""
+
+
 REFINE_PROMPT = """\
 あなたはテストシナリオを人間と共同レビューするテストエンジニアです。
 要求、現在のシナリオ、これまでの会話、最新の依頼を踏まえて改訂案を作成してください。
@@ -33,9 +42,14 @@ REFINE_PROMPT = """\
 ## 指示
 - 最新の依頼に必要な変更だけを行い、無関係なシナリオは維持してください。
 - 要求に反する変更は行わず、依頼を反映できない場合は理由を回答してください。
+- 最新の依頼に「要求の確認への回答」がある場合は、該当箇所に限りユーザーが選んだ要求の解釈を優先してください。
+  会話履歴と現在のシナリオを参照し、回答済みの解釈に基づいて不足しているシナリオや観点も追加してください。
+  未解決の項目や追加確認が必要な点のみをquestionsに返し、回答で解決した質問は繰り返さないでください。
+  提案は採用されるまで反映されないため、会話中のAIの案を確定した仕様として扱わないでください。
 - replyには依頼への簡潔な回答、reasonには変更点と根拠を記述してください。
 - scenariosには変更後の完全なシナリオ一覧を返してください。
 - 現在デバッグ用のため、シナリオの生成は最大3件までとしてください。
+{question_instruction}
 
 # 要求
 {requirements}
@@ -56,10 +70,15 @@ class ScenarioCreator:
     def __init__(self, requirements: str):
         self.requirements = requirements
 
-    def create(self) -> Scenarios:
+    def create(self, *, review_requirements: bool = True) -> Scenarios:
         prompt = CREATE_PROMPT.format(
             requirements=self.requirements,
-            table_body=self._create_viewpoints_table()
+            table_body=self._create_viewpoints_table(),
+            review_instruction=(
+                QUESTION_INSTRUCTION
+                + '- itemsには確認を待たずに導出できるシナリオだけを含めてください。'
+                if review_requirements else '- 人によるレビューは行わないため、従来どおりシナリオを導出し、questionsは空にしてください。'
+            ),
         )
 
         client = Client('gpt-6-luna')
@@ -80,6 +99,7 @@ class ScenarioCreator:
             scenarios=json.dumps(scenarios, ensure_ascii=False, indent=2),
             history=json.dumps(history, ensure_ascii=False, indent=2),
             message=message,
+            question_instruction=QUESTION_INSTRUCTION,
         )
         response = Client('gpt-6-luna').chat.create(
             prompt,

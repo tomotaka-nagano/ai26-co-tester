@@ -1,6 +1,7 @@
 import hashlib
 import json
 from dataclasses import dataclass, field, replace
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 
 import tiktoken
@@ -21,6 +22,7 @@ class EvidenceExcerpt:
     group: str = ''
     text_start: int | None = None
     requirement_eligible: bool = False
+    execution_result: bool = False
 
 
 @dataclass
@@ -42,12 +44,14 @@ def request_tokens(prompt: str) -> int:
 
 def build_analysis_plan(snapshot: ReportSnapshot, instruction: str, max_tokens: int) -> AnalysisPlan:
     context, work, notes = _collect_excerpts(snapshot)
+    if not work:
+        return AnalysisPlan([], [], notes, [])
     metadata = snapshot.model_dump(mode='json', exclude={'evidence', 'limitations'})
     header = instruction + '\n\n# 固定記録の抜粋\n'
     base = {'metadata': metadata, 'notes': notes, 'context': [], 'records': []}
     budget = (max_tokens - request_tokens(header + _json(base)) - 256) // 2
     if budget < 512:
-        raise ValueError('レポートの入力上限が小さすぎます。CO_TEST_REPORT_MAX_INPUT_TOKENSを増やしてください')
+        raise ValueError('レポートの入力上限が小さすぎます。env.toml と CO_TEST_REPORT_MAX_INPUT_TOKENS を確認してください')
     contexts = _pack([[item] for item in context], budget)
     records = _pack(work, budget)
     prompts = [header + _json({**base, 'context': resources, 'records': entries})
@@ -62,7 +66,7 @@ def build_analysis_plan(snapshot: ReportSnapshot, instruction: str, max_tokens: 
 def _collect_excerpts(snapshot: ReportSnapshot) -> tuple[list[EvidenceExcerpt], list[list[EvidenceExcerpt]], list[str]]:
     context: list[EvidenceExcerpt] = []
     work: list[list[EvidenceExcerpt]] = []
-    notes: list[str] = []
+    notes = ['AI分析はNG・実行不能・結果不明とその関連記録が対象です。OKのみのケースは元証拠に保持しています。']
     seen: set[tuple[str, int | None, str]] = set()
     for evidence in snapshot.evidence:
         if evidence.format == 'unavailable':
@@ -71,7 +75,9 @@ def _collect_excerpts(snapshot: ReportSnapshot) -> tuple[list[EvidenceExcerpt], 
             notes.append(f'{evidence.evidence_id}: 出典一覧・生成理由の重複記録はAI送信対象外（元証拠は保存）')
             continue
         source = json.loads(evidence.content) if evidence.format == 'json' else evidence.content
-        value = _project(evidence, source, snapshot, notes)
+        value = _project(evidence, source)
+        if value != source:
+            notes.append(f'{evidence.evidence_id}: 対象を特定する前のケース本文は元証拠に保持しています')
         signature = (evidence.kind, evidence.cycle_number, hashlib.sha256(_json(value).encode()).hexdigest())
         if signature in seen:
             notes.append(f'{evidence.evidence_id}: 同一cycleの同一内容は重複送信しない（元証拠は保存）')
@@ -87,81 +93,179 @@ def _collect_excerpts(snapshot: ReportSnapshot) -> tuple[list[EvidenceExcerpt], 
             work.extend(_execution_groups(excerpt))
         else:
             work.append([excerpt])
-    return context, work, notes
+    return _focus_analysis(snapshot, context, work, notes)
 
 
-def _project(evidence: Evidence, value: JsonValue, snapshot: ReportSnapshot, notes: list[str]) -> JsonValue:
+def _project(evidence: Evidence, value: JsonValue) -> JsonValue:
+    if evidence.kind == 'decisions' and isinstance(value, list):
+        return [{key: item for key, item in entry.items() if key != 'testcases'}
+                if isinstance(entry, dict) else entry for entry in value]
+    if evidence.kind == 'validation' and isinstance(value, dict):
+        return {key: item for key, item in value.items() if key not in {'testcases', 'normalized_test_case'}}
+    if evidence.kind == 'generation_progress' and isinstance(value, dict):
+        return {key: item for key, item in value.items() if key != 'groups'}
+    return value
+
+
+def _focus_analysis(
+    snapshot: ReportSnapshot, context: list[EvidenceExcerpt], work: list[list[EvidenceExcerpt]], notes: list[str],
+) -> tuple[list[EvidenceExcerpt], list[list[EvidenceExcerpt]], list[str]]:
+    entries = [item for unit in work for item in unit]
+    results = [item for item in entries if item.execution_result]
+    validation = [case for item in entries if item.kind == 'validation' for case in _invalid_cases(item)]
+    if _only_passed(snapshot, context, entries, results):
+        return [], [], notes
+    cases = [case for item in entries if item.kind == 'testcases' for case in _list_excerpts(item)]
+    aliases = _case_aliases([*cases, *(item for item in entries if item.group)])
+    target_groups = {item.group for item in [*results, *validation] if item.group and not _passed(item)}
+    selected = {_case_identity(item, aliases) for item in [*entries, *validation] if item.group in target_groups}
+    relevant = [case for case in cases if case.group and _case_identity(case, aliases) in selected]
+    work = [[item for item in unit if _include_record(item, aliases, selected)] for unit in work]
+    work.extend([case] for case in [*validation, *relevant])
+    scopes = {(item.cycle_number, _text_field(item.value, 'scenario_id'))
+              for item in [*validation, *relevant, *(item for unit in work for item in unit if item.group)]}
+    context = [part for item in context for part in _scope_context(item, scopes)]
+    return context, [unit for unit in work if unit] or [[]], notes
+
+
+def _only_passed(
+    snapshot: ReportSnapshot, context: list[EvidenceExcerpt], entries: list[EvidenceExcerpt],
+    results: list[EvidenceExcerpt],
+) -> bool:
+    rounds = [value for item in context if item.kind == 'rounds' and isinstance(item.value, list)
+              for value in item.value]
+    return (snapshot.source_status != 'error' and snapshot.execution_verdict == 'Pass' and bool(results)
+            and all(_text_field(value, 'verdict') == 'Pass' for value in rounds)
+            and all(_passed(item) for item in results)
+            and not any(item.kind == 'validation' and isinstance(item.value, dict)
+                        and item.value.get('valid') is False for item in entries))
+
+
+def _include_record(item: EvidenceExcerpt, aliases: dict[tuple[int | None, str], str], selected: set[str]) -> bool:
+    if item.kind == 'testcases':
+        return False
+    if item.kind != 'execution' or not item.group:
+        return True
+    return _case_identity(item, aliases) in selected
+
+
+def _scope_context(item: EvidenceExcerpt, scopes: set[tuple[int | None, str]]) -> list[EvidenceExcerpt]:
+    if item.kind != 'scenarios':
+        return [item]
+    if isinstance(item.value, dict):
+        item = replace(item, pointer='/items', value=item.value.get('items'))
+    return [case for case in _list_excerpts(item)
+            if (identifier := _text_field(case.value, 'scenario_id')) and (case.cycle_number, identifier) in scopes]
+
+
+def _list_excerpts(item: EvidenceExcerpt) -> Iterator[EvidenceExcerpt]:
+    if isinstance(item.value, list):
+        for index, value in enumerate(item.value):
+            key = _case_key(value, '')
+            yield replace(item, pointer=_pointer(item.pointer, index), value=value,
+                          group=_group(item, key) if key else '')
+
+
+def _invalid_cases(item: EvidenceExcerpt) -> Iterator[EvidenceExcerpt]:
+    if not isinstance(item.value, dict) or item.value.get('valid') is not False or not isinstance(item.source, dict):
+        return
+    errors = item.value.get('errors')
+    if not isinstance(errors, list):
+        return
+    prefix = '$/cases/'
+    indices = {field.removeprefix(prefix).split('/', 1)[0] for error in errors
+               if (field := _text_field(error, 'field')).startswith(prefix)}
+    cases = replace(item, pointer='/testcases', value=item.source.get('testcases'))
+    yield from (case for case in _list_excerpts(cases) if case.pointer.rsplit('/', 1)[-1] in indices)
+
+
+def _text_field(value: JsonValue, field: str) -> str:
+    text = value.get(field) if isinstance(value, dict) else None
+    return text if isinstance(text, str) else ''
+
+
+def _case_aliases(cases: list[EvidenceExcerpt]) -> dict[tuple[int | None, str], str]:
+    candidates: dict[tuple[int | None, str], set[str]] = defaultdict(set)
+    for item in cases:
+        identifier, name = _text_field(item.value, 'testcase_id'), _case_name(item.value)
+        if identifier and name:
+            candidates[item.cycle_number, name].add(identifier)
+    return {name: next(iter(ids)) for name, ids in candidates.items() if len(ids) == 1}
+
+
+def _case_identity(item: EvidenceExcerpt, aliases: dict[tuple[int | None, str], str]) -> str:
+    identifier = _text_field(item.value, 'testcase_id')
+    if not identifier:
+        name = _case_name(item.value)
+        alias = aliases.get((item.cycle_number, name))
+        if alias and item.group in {_group(item, name), _group(item, alias)}:
+            identifier = alias
+    return f'id:{identifier}' if identifier else item.group
+
+
+def _passed(item: EvidenceExcerpt) -> bool:
+    value = item.value
+    if not isinstance(value, dict) or _text_field(value, 'status').lower() not in {'pass', 'passed'}:
+        return False
+    steps = value.get('steps')
+    return not isinstance(steps, list) or not any(_failed_step(step) for step in steps)
+
+
+def _failed_step(value: JsonValue) -> bool:
     if not isinstance(value, dict):
-        if evidence.kind == 'decisions' and isinstance(value, list) and _has_execution_inputs(
-            snapshot, evidence.cycle_number,
-        ):
-            notes.append(f'{evidence.evidence_id}: 追加ケース本文は実行入力を参照し、決定理由のみ送信')
-            return [{key: item for key, item in entry.items() if key != 'testcases'}
-                    if isinstance(entry, dict) else entry for entry in value]
-        return value
-    redundant: set[str] = set()
-    if _has_execution_inputs(snapshot, evidence.cycle_number):
-        if evidence.kind == 'validation' and value.get('valid') is True:
-            redundant = {'testcases', 'normalized_test_case'}
-        elif evidence.kind == 'generation_progress':
-            redundant = {'groups'}
-    omitted = redundant.intersection(value)
-    if omitted:
-        notes.append(f'{evidence.evidence_id}: {", ".join(sorted(omitted))}は実行入力と重複するため送信対象外')
-    return {key: item for key, item in value.items() if key not in omitted}
-
-
-def _has_execution_inputs(snapshot: ReportSnapshot, cycle: int | None) -> bool:
-    for evidence in snapshot.evidence:
-        if evidence.kind == 'execution' and evidence.format == 'json' and evidence.cycle_number == cycle:
-            value = json.loads(evidence.content)
-            if isinstance(value, list) and any(
-                isinstance(item, dict) and isinstance(item.get('testcases'), list) and item['testcases']
-                for item in value
-            ):
-                return True
-    return False
+        return False
+    if _text_field(value, 'status').lower() in {'fail', 'failed', 'error', 'timeout', 'unable'}:
+        return True
+    assertions = value.get('assertions')
+    return isinstance(assertions, list) and any(isinstance(item, dict) and item.get('passed') is False
+                                                for item in assertions)
 
 
 def _execution_groups(excerpt: EvidenceExcerpt) -> list[list[EvidenceExcerpt]]:
     if not isinstance(excerpt.value, list):
-        return [[excerpt]]
+        return [[replace(excerpt, execution_result=True)]]
     groups: dict[str, list[EvidenceExcerpt]] = {}
     for index, entry in enumerate(excerpt.value):
         result = entry.get('result') if isinstance(entry, dict) else None
         if not isinstance(entry, dict) or not isinstance(result, dict):
             key = _case_key(entry, f'{excerpt.evidence_id}/{index}')
             groups.setdefault(key, []).append(replace(
-                excerpt, pointer=f'/{index}', value=entry, group=_group(excerpt, key),
+                excerpt, pointer=f'/{index}', value=entry, group=_group(excerpt, key), execution_result=True,
             ))
             continue
         inputs = entry.get('testcases', [])
         cases = result.get('scenarios', [])
         if not isinstance(inputs, list) or not isinstance(cases, list):
-            groups[f'{excerpt.evidence_id}/{index}'] = [replace(excerpt, pointer=f'/{index}', value=entry)]
+            groups[f'{excerpt.evidence_id}/{index}'] = [
+                replace(excerpt, pointer=f'/{index}', value=entry, execution_result=True),
+            ]
             continue
         keys = _input_keys(inputs, f'{excerpt.evidence_id}/{index}')
-        names = [_case_name(case) for case in inputs]
+        input_names = Counter(_case_name(case) for case in inputs)
         for case_index, case in enumerate(inputs):
             key = _case_key(case, f'{excerpt.evidence_id}/{index}/testcases/{case_index}')
-            if names[case_index] and names.count(names[case_index]) > 1:
+            if not _text_field(case, 'testcase_id') and input_names[_case_name(case)] > 1:
                 key = f'{excerpt.evidence_id}/{index}/testcases/{case_index}'
             groups.setdefault(key, []).append(replace(
                 excerpt, pointer=f'/{index}/testcases/{case_index}', value=case, group=_group(excerpt, key),
             ))
-        names = [_case_name(case) for case in cases]
+        result_names = Counter(_case_name(case) for case in cases)
         for case_index, case in enumerate(cases):
             fallback = f'{excerpt.evidence_id}/{index}/result/{case_index}'
             key = _case_key(case, fallback)
             if not isinstance(case, dict) or not isinstance(case.get('testcase_id'), str):
-                key = keys.get(_case_name(case), key if names.count(names[case_index]) == 1 else fallback)
+                name = _case_name(case)
+                key = keys.get(name, key) if result_names[name] == 1 and input_names[name] <= 1 else fallback
             groups.setdefault(key, []).append(replace(
                 excerpt, pointer=f'/{index}/result/scenarios/{case_index}', value=case, group=_group(excerpt, key),
+                execution_result=True,
             ))
         metadata = {key: value for key, value in entry.items() if key not in {'testcases', 'result'}}
         groups[f'{excerpt.evidence_id}/{index}/metadata'] = [replace(excerpt, pointer=f'/{index}', value=metadata)]
         other = {key: value for key, value in result.items() if key != 'scenarios'}
-        groups[f'{excerpt.evidence_id}/{index}/result'] = [replace(excerpt, pointer=f'/{index}/result', value=other)]
+        groups[f'{excerpt.evidence_id}/{index}/result'] = [
+            replace(excerpt, pointer=f'/{index}/result', value=other, execution_result=not cases),
+        ]
     return list(groups.values())
 
 
@@ -169,10 +273,10 @@ def _input_keys(value: JsonValue, prefix: str) -> dict[str, str]:
     keys: dict[str, str] = {}
     if not isinstance(value, list):
         return keys
-    names = [_case_name(item) for item in value]
+    names = Counter(_case_name(item) for item in value)
     for index, item in enumerate(value):
-        name = names[index]
-        if name and names.count(name) == 1:
+        name = _case_name(item)
+        if name and names[name] == 1:
             keys[name] = _case_key(item, f'{prefix}/testcases/{index}')
     return keys
 

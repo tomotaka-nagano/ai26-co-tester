@@ -2,6 +2,7 @@ import json
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from uuid import uuid4
 
@@ -23,6 +24,7 @@ from src.api.models import (
     ResultApprovalRequest,
     ResultAnalysis,
     ScenarioProposal,
+    ScenarioQuestion,
     ScenarioRefineRequest,
     ScenarioReview,
     VerificationAccepted,
@@ -60,6 +62,8 @@ class VerificationService:
         self.environments = environments
         self.work_root = work_root
         self.agentic_runner = agentic_runner
+        self._scenario_review_lock = Lock()
+        self._result_approval_lock = Lock()
         self.executor = ThreadPoolExecutor(
             max_workers=4, thread_name_prefix='verification'
         )
@@ -94,6 +98,7 @@ class VerificationService:
             agent_round=row['agent_round'],
             max_rounds=row['max_rounds'],
             repair_count=row['repair_count'],
+            can_retry_testcase_generation=self._can_retry_testcase_generation(row),
             error=row['error'],
             error_details=self._error_details(row.get('error_details_json')),
             created_at=row['created_at'],
@@ -137,6 +142,8 @@ class VerificationService:
             if paths.get('source_manifest_path')
             else None
         )
+        rounds = self.repository.execution_rounds(verification_id)
+        round_by_path = {item['log_path']: item['round_number'] for item in rounds}
         return ArtifactBundle(
             verification_id=verification_id,
             source_manifest_path=str(manifest_path) if manifest_path else None,
@@ -158,7 +165,7 @@ class VerificationService:
             else None,
             execution_log_paths=paths.get('execution_log_paths', []),
             execution_logs=[
-                {'round_number': index, 'entries': self._read_optional_json(path)}
+                {'round_number': round_by_path.get(path, index), 'entries': self._read_optional_json(path)}
                 for index, path in enumerate(
                     paths.get('execution_log_paths') or ([str(execution_path)] if execution_path else []),
                     start=1,
@@ -169,7 +176,7 @@ class VerificationService:
                 str(analysis_path) if analysis_path else None
             ),
             testcase_revisions=self.repository.testcase_revisions(verification_id),
-            execution_rounds=self.repository.execution_rounds(verification_id),
+            execution_rounds=rounds,
             result_analysis_records=self.repository.result_analyses(verification_id),
             llm_judgment_log_path=str(judgment_path),
             llm_judgments=json.loads(judgment_path.read_text(encoding='utf-8')),
@@ -188,6 +195,7 @@ class VerificationService:
             verification_id=verification_id,
             revision=revision['revision'],
             scenarios=revision['scenarios'],
+            questions=revision['questions'],
             messages=self.repository.scenario_messages(verification_id),
             proposals=[
                 self._scenario_proposal(proposal)
@@ -197,32 +205,70 @@ class VerificationService:
 
     def refine_scenarios(
         self, verification_id: str, request: ScenarioRefineRequest
-    ) -> ScenarioProposal:
+    ) -> ScenarioProposal | ScenarioReview:
+        with self._scenario_review_lock:
+            row, revision = self._refinement_base(verification_id, request.base_revision)
+            questions = revision['questions']
+            message = self._refinement_message(request, questions)
+            if questions:
+                self._require_no_pending_scenario_proposals(verification_id)
+            history = self.repository.scenario_messages(verification_id)
+        refinement = self.pipeline.refine_scenarios(
+            VerificationCreate.model_validate_json(row['request_json']),
+            revision['scenarios'],
+            history,
+            message,
+        )
+        new_questions = self._identify_questions(refinement.get('questions', []))
+        with self._scenario_review_lock:
+            _, current = self._refinement_base(verification_id, request.base_revision)
+            if current['questions'] != questions:
+                raise ConflictError('確認項目が更新されました。画面を再読み込みしてください')
+            if questions or new_questions:
+                self._require_no_pending_scenario_proposals(verification_id)
+            return self._record_refinement(
+                verification_id, request.base_revision, message, refinement, new_questions
+            )
+
+    def _refinement_base(
+        self, verification_id: str, base_revision: int
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         row = self._reviewing_scenarios(verification_id)
         paths = json.loads(row['artifacts_json'])
         revision = self._latest_scenario_revision(
             verification_id, Path(paths['scenarios_path'])
         )
-        if revision['revision'] != request.base_revision:
+        if revision['revision'] != base_revision:
             raise ConflictError('指定されたシナリオ版は最新ではありません')
-        self.repository.add_scenario_message(
-            verification_id, 'user', request.message
-        )
-        history = self.repository.scenario_messages(verification_id)
-        verification = VerificationCreate.model_validate_json(row['request_json'])
-        refinement = self.pipeline.refine_scenarios(
-            verification,
-            revision['scenarios'],
-            history,
-            request.message,
-        )
-        self.repository.add_scenario_message(
-            verification_id, 'assistant', refinement['reply']
-        )
+        return row, revision
+
+    @staticmethod
+    def _refinement_message(
+        request: ScenarioRefineRequest, questions: list[dict[str, Any]]
+    ) -> str:
+        if not questions and request.message is not None:
+            return request.message
+        if not questions or request.answers.keys() != {item['question_id'] for item in questions}:
+            raise ConflictError('現在の確認項目すべてに回答してください')
+        answers = [
+            f'{index}. {item["requirement"]}: {item["question"]}\n回答: {request.answers[item["question_id"]]}'
+            for index, item in enumerate(questions, start=1)
+        ]
+        return '要求の確認への回答:\n' + '\n\n'.join(answers)
+
+    def _record_refinement(
+        self, verification_id: str, base_revision: int, message: str,
+        refinement: dict[str, Any], questions: list[dict[str, Any]],
+    ) -> ScenarioProposal | ScenarioReview:
+        self.repository.add_scenario_message(verification_id, 'user', message)
+        self.repository.add_scenario_message(verification_id, 'assistant', refinement['reply'])
+        if questions:
+            self.repository.set_scenario_questions(verification_id, base_revision, questions)
+            return self.scenarios(verification_id)
         proposal = self.repository.create_scenario_proposal(
             str(uuid4()),
             verification_id,
-            request.base_revision,
+            base_revision,
             refinement['reply'],
             refinement['reason'],
             refinement['scenarios'],
@@ -232,14 +278,15 @@ class VerificationService:
     def accept_scenario_proposal(
         self, verification_id: str, proposal_id: str
     ) -> ScenarioReview:
-        self._reviewing_scenarios(verification_id)
-        self._validate_proposal_owner(verification_id, proposal_id)
-        try:
-            revision = self.repository.accept_scenario_proposal(proposal_id)
-        except ValueError as error:
-            raise ConflictError(str(error)) from error
-        self._write_scenario_revision(verification_id, revision)
-        return self.scenarios(verification_id)
+        with self._scenario_review_lock:
+            self._reviewing_scenarios(verification_id)
+            self._validate_proposal_owner(verification_id, proposal_id)
+            try:
+                revision = self.repository.accept_scenario_proposal(proposal_id)
+            except ValueError as error:
+                raise ConflictError(str(error)) from error
+            self._write_scenario_revision(verification_id, revision)
+            return self.scenarios(verification_id)
 
     def reject_scenario_proposal(
         self, verification_id: str, proposal_id: str
@@ -286,10 +333,23 @@ class VerificationService:
         revision = self.repository.latest_scenario_revision(verification_id)
         if revision:
             return revision
-        self.repository.create_scenario_revision(
-            verification_id, self._read_scenarios(path)
-        )
+        self._initialize_scenario_revision(verification_id, path)
         return self.repository.latest_scenario_revision(verification_id) or {}
+
+    def _initialize_scenario_revision(self, verification_id: str, path: Path) -> None:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        self.repository.create_scenario_revision(
+            verification_id,
+            data if isinstance(data, list) else data.get('items', []),
+            self._identify_questions([] if isinstance(data, list) else data.get('questions', [])),
+        )
+
+    @staticmethod
+    def _identify_questions(questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            ScenarioQuestion.model_validate({**item, 'question_id': str(uuid4())}).model_dump()
+            for item in questions
+        ]
 
     def _write_scenario_revision(
         self, verification_id: str, revision: dict[str, Any]
@@ -358,24 +418,41 @@ class VerificationService:
         return self._accepted(self._get_row(verification_id))
 
     def approve_scenarios(self, verification_id: str) -> VerificationAccepted:
-        self._reviewing_scenarios(verification_id)
+        with self._scenario_review_lock:
+            row = self._reviewing_scenarios(verification_id)
+            path = Path(json.loads(row['artifacts_json'])['scenarios_path'])
+            if self._latest_scenario_revision(verification_id, path)['questions']:
+                raise ConflictError('未解決の要求の確認項目があります')
+            self._require_no_pending_scenario_proposals(verification_id)
+            self.repository.update(
+                verification_id, status=VerificationStatus.GENERATING_TESTCASES
+            )
+        self.executor.submit(self._generate_testcases_and_run, verification_id)
+        return self._accepted(self._get_row(verification_id))
+
+    def _require_no_pending_scenario_proposals(self, verification_id: str) -> None:
         proposals = self.repository.scenario_proposals(verification_id)
         if any(proposal['status'] == 'pending' for proposal in proposals):
             raise ConflictError('未処理のシナリオ提案があります')
-        self.repository.update(
-            verification_id, status=VerificationStatus.GENERATING_TESTCASES
-        )
-        self.executor.submit(self._generate_testcases_and_run, verification_id)
-        return self._accepted(self._get_row(verification_id))
 
     def approve_result(
         self, verification_id: str, request: ResultApprovalRequest
     ) -> VerificationAccepted:
+        with self._result_approval_lock:
+            return self._handle_result_action(verification_id, request)
+
+    def _handle_result_action(
+        self, verification_id: str, request: ResultApprovalRequest
+    ) -> VerificationAccepted:
         row = self._get_row(verification_id)
+        if request.action == ResultApprovalAction.RETRY_TESTCASE_GENERATION:
+            return self._retry_testcase_generation(row, request)
         if row['status'] != VerificationStatus.AWAITING_RESULT_APPROVAL:
             raise ConflictError('テスト結果の承認待ちではありません')
         if request.action == ResultApprovalAction.RESTART_FROM_SCENARIOS:
             return self._restart_from_scenarios(verification_id, request)
+        if request.action == ResultApprovalAction.RESTART_FROM_EXECUTION:
+            return self._restart_from_execution(row, request)
         result = json.loads(row['result_json'])
         expected = self._approval_verdict(request.action)
         if result['verdict'] != expected and not (request.reason or '').strip():
@@ -397,6 +474,64 @@ class VerificationService:
         )
         self._send_webhook(verification_id)
         return self._accepted(self._get_row(verification_id))
+
+    @staticmethod
+    def _can_retry_testcase_generation(row: dict[str, Any]) -> bool:
+        if row['status'] != VerificationStatus.ERROR:
+            return False
+        paths = json.loads(row['artifacts_json'] or '{}')
+        return bool(
+            paths.get('scenarios_path') and paths.get('testcase_generation_checkpoint_path')
+            and not paths.get('testcases_path')
+        )
+
+    def _retry_testcase_generation(
+        self, row: dict[str, Any], request: ResultApprovalRequest
+    ) -> VerificationAccepted:
+        if not self._can_retry_testcase_generation(row):
+            raise ConflictError('テストケース生成から再試行できる検証ではありません')
+        paths = json.loads(row['artifacts_json'])
+        if not Path(paths['scenarios_path']).is_file():
+            raise ConflictError('再利用できる確定済みシナリオがありません')
+        self.repository.create_approval_event(row['id'], request.action, request.reason, None)
+        updated = self.repository.update(
+            row['id'], status=VerificationStatus.GENERATING_TESTCASES, error=None,
+            error_details_json=None, cancel_requested=0, progress_total=0, progress_completed=0,
+        )
+        self.executor.submit(self._generate_testcases_and_run, row['id'])
+        return self._accepted(updated)
+
+    def _restart_from_execution(
+        self, row: dict[str, Any], request: ResultApprovalRequest
+    ) -> VerificationAccepted:
+        cycle = row['cycle_number'] + 1
+        paths = json.loads(row['artifacts_json'] or '{}')
+        work_dir = self.work_root / row['id'] / f'cycle-{cycle}'
+        artifacts = self._prepare_execution_restart(paths, work_dir)
+        self.repository.create_approval_event(row['id'], request.action, request.reason, None)
+        updated = self.repository.update(
+            row['id'], status=VerificationStatus.EXECUTING_TESTS,
+            artifacts_json=artifacts, result_json=None, cycle_number=cycle,
+            progress_completed=0, repair_count=0, agent_round=0, cancel_requested=0,
+            remote_test_id=None, source_set_id=None, remote_status=None, remote_phase=None,
+        )
+        self.executor.submit(self._execute, row['id'])
+        return self._accepted(updated)
+
+    @staticmethod
+    def _prepare_execution_restart(paths: dict[str, Any], work_dir: Path) -> dict[str, Any]:
+        source = paths.get('testcases_path')
+        if not source or not Path(source).is_file():
+            raise ConflictError('再利用できるテストケースがありません')
+        inputs = Path(source).parent / 'inputs'
+        if inputs.is_dir():
+            shutil.copytree(inputs, work_dir / 'inputs', dirs_exist_ok=True)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        copied = shutil.copy2(source, work_dir / 'testcases.json')
+        return {
+            key: value for key, value in paths.items()
+            if key not in {'result_analysis_log_path', 'execution_log_path', 'agent_decision_log_path'}
+        } | {'testcases_path': str(copied)}
 
     def _restart_from_scenarios(
         self, verification_id: str, request: ResultApprovalRequest
@@ -482,10 +617,7 @@ class VerificationService:
                     request, self.work_root / verification_id
                 )
                 self._check_canceled(verification_id)
-                scenarios = self._read_scenarios(Path(artifacts['scenarios_path']))
-                self.repository.create_scenario_revision(
-                    verification_id, scenarios
-                )
+                self._initialize_scenario_revision(verification_id, Path(artifacts['scenarios_path']))
                 self.repository.update(
                     verification_id,
                     status=VerificationStatus.REVIEWING_SCENARIOS,
@@ -521,8 +653,11 @@ class VerificationService:
             row = self._get_row(verification_id)
             request = VerificationCreate.model_validate_json(row['request_json'])
             artifacts = json.loads(row['artifacts_json'])
-            work_dir = self.work_root / verification_id
-            checkpoint = work_dir / 'testcases-generation-progress.json'
+            previous_checkpoint = artifacts.get('testcase_generation_checkpoint_path')
+            checkpoint = Path(previous_checkpoint) if previous_checkpoint else (
+                self.work_root / verification_id / 'testcases-generation-progress.json'
+            )
+            work_dir = checkpoint.parent
             artifacts['testcase_generation_checkpoint_path'] = str(checkpoint)
             self.repository.update(verification_id, artifacts_json=artifacts)
             generated = self.pipeline.generate_testcases(
@@ -593,8 +728,7 @@ class VerificationService:
             request = VerificationCreate.model_validate_json(row['request_json'])
             work_dir = self.work_root / verification_id / f'cycle-{row["cycle_number"]}'
             artifacts = self.pipeline.generate_scenarios(request, work_dir)
-            scenarios = self._read_scenarios(Path(artifacts['scenarios_path']))
-            self.repository.create_scenario_revision(verification_id, scenarios)
+            self._initialize_scenario_revision(verification_id, Path(artifacts['scenarios_path']))
             self.repository.update(
                 verification_id,
                 status=VerificationStatus.REVIEWING_SCENARIOS,
@@ -728,9 +862,10 @@ class VerificationService:
     ) -> None:
         row = self._get_row(verification_id)
         artifacts = json.loads(row['artifacts_json'])
-        archived_log = self._archive_execution_log(row, log_path, artifacts)
+        rounds = self.repository.execution_rounds(verification_id)
+        round_number = rounds[-1]['round_number'] + 1 if rounds else 1
+        archived_log = self._archive_execution_log(round_number, log_path, artifacts)
         artifacts['execution_log_path'] = str(archived_log)
-        round_number = row['repair_count'] + 1
         revision = self._current_testcase_revision(
             verification_id, Path(artifacts['testcases_path'])
         )
@@ -775,9 +910,8 @@ class VerificationService:
             self._send_webhook(verification_id)
 
     def _archive_execution_log(
-        self, row: dict[str, Any], log_path: Path, artifacts: dict[str, Any]
+        self, round_number: int, log_path: Path, artifacts: dict[str, Any]
     ) -> Path:
-        round_number = row['repair_count'] + 1
         archived = log_path.parent / f'execution-log-round-{round_number}.json'
         if log_path != archived:
             shutil.copy2(log_path, archived)
